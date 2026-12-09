@@ -1,0 +1,810 @@
+"""Buea World Studio backend: asset library, levels and places (3D labels).
+
+    python server.py                      # http://127.0.0.1:8000, API only (use `npm run dev` in web/ for the pages)
+    python server.py --host 0.0.0.0       # reachable from phones on your LAN
+    STUDIO_TOKEN=secret python server.py  # require `Authorization: Bearer secret` for every write
+
+If web/dist exists (npm run build), the built pages are served too, so `python server.py` alone runs the studio.
+JSON files on disk are the store (data/custom_assets, data/levels, data/places); writes are atomic and serialised.
+This is a local authoring tool, not a game server: it never decides gameplay outcomes.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import os
+import re
+import shutil
+import struct
+import subprocess
+import tempfile
+import threading
+import uuid
+from datetime import datetime, timezone
+from pathlib import Path
+
+from flask import Flask, abort, jsonify, request, send_from_directory
+
+ROOT = Path(__file__).resolve().parent
+SEED = ROOT / "data"
+# STUDIO_DATA points the store at a persistent disk in production (Render: /var/data); default is ./data.
+DATA = Path(os.environ.get("STUDIO_DATA") or SEED).resolve()
+ASSET_ROOT = DATA / "custom_assets"
+MODEL_DIR = ASSET_ROOT / "models"
+ASSET_MANIFEST = ASSET_ROOT / "assets.json"
+LEVEL_ROOT = DATA / "levels"
+PLACE_ROOT = DATA / "places"
+EXPORT = ROOT / "export"
+DIST = ROOT / "web" / "dist"
+OPTIMIZER = ROOT / "web" / "tools" / "optimize.mjs"
+
+MAX_UPLOAD_MB = 25
+MAX_ENTITIES = 5000
+MAX_PLACES = 5000
+MAX_REMOVED_BUILDINGS = 5000
+ASSET_CATEGORIES = ("prop", "building", "vehicle", "vegetation", "sign", "character", "other")
+ENTITY_TYPES = ("prop", "label", "spawn", "trigger", "builtin")
+WEATHER = ("clear", "cloudy", "mist", "rain")
+# Generated world assets a level may swap or hide (see web/src/engine/overrides.js -> DEFAULT_ASSETS).
+DEFAULT_ASSETS = ("tree_broadleaf", "tree_palm", "pole", "kiosk", "vendor_table", "market_stall", "taxi", "okada",
+                  "banana", "water_tank")
+OVERRIDE_MODES = ("hide", "mix", "default", "prefab", "asset")   # default/prefab/asset: single-model (older files)
+VARIANT_MODES = ("default", "prefab", "asset")
+MAX_VARIANTS = 8
+CHUNK_RE = re.compile(r"^c_\d{2,3}_\d{2,3}$")
+ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,47}$")
+WORLD_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
+
+def seed_data_dir() -> None:
+    """First boot on an empty disk: copy the levels, places and models shipped with the code.
+
+    Files that already exist are never overwritten: after the first deploy the disk is the source of truth.
+    """
+    if DATA == SEED.resolve() or not SEED.is_dir():
+        return
+    for sub in ("custom_assets", "levels", "places"):
+        src = SEED / sub
+        if not src.is_dir():
+            continue
+        for f in src.rglob("*"):
+            dst = DATA / sub / f.relative_to(src)
+            if f.is_file() and not dst.exists():
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(f, dst)
+
+
+seed_data_dir()
+for d in (MODEL_DIR, LEVEL_ROOT, PLACE_ROOT):
+    d.mkdir(parents=True, exist_ok=True)
+
+app = Flask(__name__, static_folder=None)
+app.config["MAX_CONTENT_LENGTH"] = MAX_UPLOAD_MB * 1024 * 1024
+_lock = threading.Lock()
+TOKEN = os.environ.get("STUDIO_TOKEN")
+ALLOWED_ORIGINS = {o for o in os.environ.get("STUDIO_ORIGINS", "").split(",") if o}
+
+
+# --------------------------------------------------------------------------- helpers
+class BadRequest(Exception):
+    pass
+
+
+@app.errorhandler(BadRequest)
+def _bad_request(e):
+    return jsonify({"error": str(e)}), 400
+
+
+@app.errorhandler(413)
+def _too_large(_e):
+    return jsonify({"error": f"Upload too large (max {MAX_UPLOAD_MB} MB)."}), 413
+
+
+@app.after_request
+def _headers(resp):
+    origin = request.headers.get("Origin")
+    if origin and origin in ALLOWED_ORIGINS:  # pages are normally same-origin (Vite proxy / served dist)
+        resp.headers["Access-Control-Allow-Origin"] = origin
+        resp.headers["Access-Control-Allow-Headers"] = "Content-Type, Authorization"
+        resp.headers["Access-Control-Allow-Methods"] = "GET, POST, PUT, DELETE, OPTIONS"
+        resp.headers["Vary"] = "Origin"
+    resp.headers["X-Content-Type-Options"] = "nosniff"
+    return resp
+
+
+@app.before_request
+def _auth():
+    if request.method in ("POST", "PUT", "DELETE") and TOKEN:
+        if request.headers.get("Authorization") != f"Bearer {TOKEN}":
+            return jsonify({"error": "Missing or wrong studio token."}), 401
+    return None
+
+
+def now() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def read_json(path: Path, default):
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except (FileNotFoundError, json.JSONDecodeError):
+        return default
+
+
+def write_json(path: Path, data) -> None:
+    """Atomic write: never leaves a half-written file if the process dies mid-save."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=path.parent, suffix=".tmp")
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        json.dump(data, f, indent=1)
+    os.replace(tmp, path)
+
+
+def num(v, name: str, lo: float = -1e6, hi: float = 1e6) -> float:
+    try:
+        f = float(v)
+    except (TypeError, ValueError):
+        raise BadRequest(f"{name} must be a number") from None
+    if not math.isfinite(f) or not lo <= f <= hi:
+        raise BadRequest(f"{name} out of range [{lo}, {hi}]")
+    return round(f, 3)
+
+
+def text(v, name: str, maxlen: int = 80, required: bool = False) -> str:
+    s = "" if v is None else str(v).strip()
+    if required and not s:
+        raise BadRequest(f"{name} is required")
+    if len(s) > maxlen:
+        raise BadRequest(f"{name} longer than {maxlen} characters")
+    return s
+
+
+def vec3(v, name: str, lo=-1e5, hi=1e5) -> list[float]:
+    if not isinstance(v, (list, tuple)) or len(v) != 3:
+        raise BadRequest(f"{name} must be [x, y, z]")
+    return [num(c, f"{name}[{i}]", lo, hi) for i, c in enumerate(v)]
+
+
+def check_world(world: str) -> str:
+    if not WORLD_RE.match(world):
+        abort(404)
+    return world
+
+
+def check_id(i: str) -> str:
+    if not ID_RE.match(i):
+        raise BadRequest("ids are lowercase letters, digits, - and _ (max 48)")
+    return i
+
+
+# --------------------------------------------------------------------------- GLB inspection
+def glb_stats(path: Path) -> dict:
+    """Validate the GLB container and return triangle count + local bounds (from accessor min/max)."""
+    with open(path, "rb") as f:
+        head = f.read(20)
+        if len(head) < 20:
+            raise BadRequest("File is not a GLB (too short).")
+        magic, version, _length, chunk_len, chunk_type = struct.unpack("<4sIIII", head)
+        if magic != b"glTF" or version != 2 or chunk_type != 0x4E4F534A:
+            raise BadRequest("File is not a binary glTF 2.0 (.glb).")
+        try:
+            gltf = json.loads(f.read(chunk_len))
+        except json.JSONDecodeError:
+            raise BadRequest("GLB JSON chunk is corrupt.") from None
+    acc = gltf.get("accessors", [])
+    tris, lo, hi = 0, [math.inf] * 3, [-math.inf] * 3
+    for mesh in gltf.get("meshes", []):
+        for prim in mesh.get("primitives", []):
+            if prim.get("mode", 4) != 4:
+                continue
+            idx = prim.get("indices")
+            pos = prim.get("attributes", {}).get("POSITION")
+            count = acc[idx]["count"] if idx is not None and idx < len(acc) else (acc[pos]["count"] if pos is not None else 0)
+            tris += count // 3
+            if pos is not None and pos < len(acc) and "min" in acc[pos]:
+                lo = [min(a, b) for a, b in zip(lo, acc[pos]["min"])]
+                hi = [max(a, b) for a, b in zip(hi, acc[pos]["max"])]
+    bounds = {"min": lo, "max": hi} if math.isfinite(lo[0]) else None
+    ext = sorted(set(gltf.get("extensionsUsed", [])))
+    return {"tris": tris, "bounds": bounds, "extensions": ext}
+
+
+def optimize_glb(src: Path, dst: Path) -> bool:
+    """Meshopt-compress with the same tool as the city pipeline. Falls back to the original on any failure."""
+    node = shutil.which("node")
+    if not node or not OPTIMIZER.exists():
+        return False
+    try:
+        r = subprocess.run([node, str(OPTIMIZER), str(src), str(dst), "meshopt"], cwd=OPTIMIZER.parent.parent,
+                           capture_output=True, text=True, timeout=180)
+    except subprocess.TimeoutExpired:
+        return False
+    return r.returncode == 0 and dst.exists() and dst.stat().st_size > 0
+
+
+# --------------------------------------------------------------------------- assets
+def load_assets() -> dict:
+    data = read_json(ASSET_MANIFEST, {"assets": []})
+    if not isinstance(data, dict):
+        data = {"assets": []}
+    return migrate_legacy_assets(data)
+
+
+def migrate_legacy_assets(data: dict) -> dict:
+    """v0 builder stored a position per asset plus a loose `placements` list. Move both into level `main`."""
+    legacy = [a for a in data.get("assets", []) if "position" in a] + data.get("placements", [])
+    if not legacy:
+        return data
+    level_path = LEVEL_ROOT / "buea" / "main.json"
+    level = read_json(level_path, None) or new_level("main", "Main", "buea")
+    by_file = {a["file"]: a for a in data.get("assets", [])}
+    for p in legacy:
+        asset = by_file.get(p.get("file"))
+        if not asset:
+            continue
+        pos = p.get("position", {})
+        rot = p.get("rotation", {})
+        level["entities"].append({
+            "id": uuid.uuid4().hex[:8], "type": "prop", "name": p.get("name") or asset["name"], "asset": asset["id"],
+            "position": [pos.get("x", 0), pos.get("y"), pos.get("z", 0)],
+            "rotation": [rot.get("x", 0), rot.get("y", 0), rot.get("z", 0)],
+            "scale": p.get("scale", 1), "props": {"snap": pos.get("y") is None},
+        })
+    write_json(level_path, level)
+    for a in data.get("assets", []):
+        for k in ("position", "rotation", "scale"):
+            a.pop(k, None)
+        a.setdefault("category", "prop")
+        path = MODEL_DIR / a["file"]
+        if path.exists() and "tris" not in a:
+            try:
+                a.update(glb_stats(path))
+            except BadRequest:
+                pass
+            a["bytes"] = path.stat().st_size
+    data.pop("placements", None)
+    write_json(ASSET_MANIFEST, data)
+    return data
+
+
+@app.get("/api/health")
+def health():
+    return jsonify({"ok": True, "assets": len(load_assets()["assets"]), "auth": bool(TOKEN)})
+
+
+@app.get("/api/assets")
+def list_assets():
+    with _lock:
+        return jsonify(load_assets())
+
+
+@app.get("/api/assets/file/<path:filename>")
+def get_asset_file(filename: str):
+    if not re.match(r"^[a-f0-9]{8}\.glb$", filename):
+        abort(404)
+    resp = send_from_directory(MODEL_DIR, filename, mimetype="model/gltf-binary")
+    resp.headers["Cache-Control"] = "public, max-age=31536000, immutable"  # ids are never reused
+    return resp
+
+
+@app.post("/api/assets")
+def create_asset():
+    up = request.files.get("file")
+    if not up or not up.filename:
+        raise BadRequest("Choose a .glb file.")
+    if not up.filename.lower().endswith(".glb"):
+        raise BadRequest("Only .glb files are supported (export glTF Binary from Blender).")
+    name = text(request.form.get("name") or up.filename.rsplit(".", 1)[0], "name", 60) or "asset"
+    category = request.form.get("category", "prop")
+    if category not in ASSET_CATEGORIES:
+        raise BadRequest(f"category must be one of {ASSET_CATEGORIES}")
+
+    asset_id = uuid.uuid4().hex[:8]
+    with tempfile.TemporaryDirectory() as td:
+        raw = Path(td) / "upload.glb"
+        up.save(raw)
+        original_bytes = raw.stat().st_size
+        stats = glb_stats(raw)  # also rejects non-GLB before running anything on it
+        out = Path(td) / "opt.glb"
+        optimized = request.form.get("optimize", "1") != "0" and optimize_glb(raw, out)
+        final = out if optimized and out.stat().st_size < original_bytes else raw
+        # bounds/tris come from the original: quantized accessors report int16 ranges, not metres
+        stats["extensions"] = glb_stats(final)["extensions"]
+        shutil.copy(final, MODEL_DIR / f"{asset_id}.glb")
+
+    asset = {"id": asset_id, "name": name, "category": category, "file": f"{asset_id}.glb",
+             "bytes": (MODEL_DIR / f"{asset_id}.glb").stat().st_size, "originalBytes": original_bytes,
+             "optimized": final is not raw, **stats, "createdAt": now()}
+    with _lock:
+        data = load_assets()
+        data["assets"].append(asset)
+        write_json(ASSET_MANIFEST, data)
+    return jsonify(asset), 201
+
+
+@app.put("/api/assets/<asset_id>")
+def update_asset(asset_id: str):
+    body = request.get_json(silent=True) or {}
+    with _lock:
+        data = load_assets()
+        asset = next((a for a in data["assets"] if a["id"] == asset_id), None)
+        if not asset:
+            abort(404)
+        if "name" in body:
+            asset["name"] = text(body["name"], "name", 60, required=True)
+        if "category" in body:
+            if body["category"] not in ASSET_CATEGORIES:
+                raise BadRequest("bad category")
+            asset["category"] = body["category"]
+        write_json(ASSET_MANIFEST, data)
+    return jsonify(asset)
+
+
+@app.delete("/api/assets/<asset_id>")
+def delete_asset(asset_id: str):
+    with _lock:
+        data = load_assets()
+        asset = next((a for a in data["assets"] if a["id"] == asset_id), None)
+        if not asset:
+            abort(404)
+        used = [f"{p.parent.name}/{p.stem}" for p in LEVEL_ROOT.glob("*/*.json")
+                if asset_id in level_assets(read_json(p, {}))]
+        if used and request.args.get("force") != "1":
+            return jsonify({"error": f"Asset is used in level(s): {', '.join(used)}", "usedIn": used}), 409
+        data["assets"].remove(asset)
+        write_json(ASSET_MANIFEST, data)
+        (MODEL_DIR / asset["file"]).unlink(missing_ok=True)
+    return jsonify({"ok": True})
+
+
+# --------------------------------------------------------------------------- levels
+def new_level(level_id: str, name: str, world: str) -> dict:
+    return {"version": 1, "id": level_id, "name": name, "world": world, "description": "",
+            "environment": {"time": 10.0, "weather": "cloudy"}, "entities": [],
+            "overrides": {"assets": {}, "buildings": []}, "updatedAt": now()}
+
+
+def clean_entity(e: dict) -> dict:
+    if not isinstance(e, dict):
+        raise BadRequest("entity must be an object")
+    t = e.get("type")
+    if t not in ENTITY_TYPES:
+        raise BadRequest(f"entity type must be one of {ENTITY_TYPES}")
+    pos = e.get("position")
+    if not isinstance(pos, list) or len(pos) != 3:
+        raise BadRequest("entity position must be [x, y, z]")
+    out = {
+        "id": check_id(str(e.get("id", ""))),
+        "type": t,
+        "name": text(e.get("name"), "name", 60),
+        "position": [num(pos[0], "x"), None if pos[1] is None else num(pos[1], "y"), num(pos[2], "z")],
+        "rotation": vec3(e.get("rotation", [0, 0, 0]), "rotation", -720, 720),
+        "scale": num(e.get("scale", 1), "scale", 0.01, 1000),
+    }
+    if t == "prop":
+        out["asset"] = text(e.get("asset"), "asset", 16, required=True)
+    if t == "builtin":
+        out["prefab"] = text(e.get("prefab"), "prefab", 32, required=True)
+    props = e.get("props") or {}
+    if not isinstance(props, dict) or len(json.dumps(props)) > 4000:
+        raise BadRequest("entity props must be a small object")
+    clean = {}
+    for k, v in props.items():
+        if not re.match(r"^[a-zA-Z][a-zA-Z0-9_]{0,31}$", k):
+            raise BadRequest(f"bad prop key {k!r}")
+        if isinstance(v, (bool, int, float)) and not (isinstance(v, float) and not math.isfinite(v)):
+            clean[k] = v
+        elif isinstance(v, str):
+            clean[k] = text(v, k, 200)
+        elif isinstance(v, list) and len(v) <= 3 and all(isinstance(x, (int, float)) for x in v):
+            clean[k] = [num(x, k) for x in v]
+        elif v is not None:
+            raise BadRequest(f"prop {k!r} must be a string, number, bool or short number list")
+    out["props"] = clean
+    return out
+
+
+def clean_overrides(o) -> dict:
+    """Level changes to the generated world: swapped/hidden default assets and removed/moved generated buildings."""
+    if o is None:
+        return {"assets": {}, "buildings": []}
+    if not isinstance(o, dict):
+        raise BadRequest("overrides must be an object")
+    assets = {}
+    for k, v in (o.get("assets") or {}).items():
+        if k not in DEFAULT_ASSETS:
+            raise BadRequest(f"unknown default asset {k!r}; one of {DEFAULT_ASSETS}")
+        if not isinstance(v, dict) or v.get("mode") not in OVERRIDE_MODES:
+            raise BadRequest(f"override {k!r} needs mode in {OVERRIDE_MODES}")
+        mode = v["mode"]
+        if mode == "hide":
+            assets[k] = {"mode": "hide"}
+            continue
+        # a single model is stored as a one-variant mix
+        raw = v.get("variants") if mode == "mix" else [{**v, "weight": 100}]
+        if not isinstance(raw, list) or not 1 <= len(raw) <= MAX_VARIANTS:
+            raise BadRequest(f"override {k!r} needs 1-{MAX_VARIANTS} variants")
+        variants = []
+        for x in raw:
+            if not isinstance(x, dict) or x.get("mode") not in VARIANT_MODES:
+                raise BadRequest(f"override {k!r}: variant mode must be one of {VARIANT_MODES}")
+            out = {"mode": x["mode"], "weight": num(x.get("weight", 1), "weight", 0, 1000),
+                   "scale": num(x.get("scale", 1), "scale", 0.01, 100)}
+            if x["mode"] == "prefab":
+                out["prefab"] = text(x.get("prefab"), "prefab", 32, required=True)
+            if x["mode"] == "asset":
+                out["asset"] = text(x.get("asset"), "asset", 16, required=True)
+                # library models are auto-fitted to the slot (pivot, axis, size) unless fit is false
+                out["fit"] = x.get("fit", True) is not False
+                turn = x.get("turn", 0)
+                if turn not in (0, 90, 180, 270):
+                    raise BadRequest(f"override {k!r}: turn must be 0, 90, 180 or 270")
+                out["turn"] = turn
+            variants.append(out)
+        if not any(x["weight"] > 0 for x in variants):
+            raise BadRequest(f"override {k!r}: at least one variant needs a weight above 0")
+        # amount (street life): 0..3 x the default number (traffic counts / share of roadside spots)
+        amount = num(v.get("amount", 1), "amount", 0, 3)
+        if len(variants) == 1 and variants[0]["mode"] == "default" and variants[0]["scale"] == 1 and amount == 1:
+            continue                                    # same as no override; keep files small
+        assets[k] = {"mode": "mix", "variants": variants}
+        if amount != 1:
+            assets[k]["amount"] = amount
+    blds = o.get("buildings") or []
+    if not isinstance(blds, list) or len(blds) > MAX_REMOVED_BUILDINGS:
+        raise BadRequest(f"overrides.buildings must be a list of at most {MAX_REMOVED_BUILDINGS}")
+    buildings, seen = [], set()
+    for b in blds:
+        if not isinstance(b, dict) or not CHUNK_RE.match(str(b.get("chunk", ""))):
+            raise BadRequest("changed building needs a chunk id like c_12_06")
+        i = b.get("i")
+        if not isinstance(i, int) or isinstance(i, bool) or not 0 <= i < 1_000_000:
+            raise BadRequest("changed building index must be a non-negative integer")
+        key = (b["chunk"], i)
+        if key in seen:
+            continue
+        seen.add(key)
+        entry = {"chunk": b["chunk"], "i": i, "x": num(b.get("x", 0), "x"), "z": num(b.get("z", 0), "z")}
+        has_x, has_z = b.get("toX") is not None, b.get("toZ") is not None
+        if has_x != has_z:
+            raise BadRequest("moved building needs both toX and toZ")
+        if has_x:
+            entry["toX"] = num(b["toX"], "toX", -100000, 100000)
+            entry["toZ"] = num(b["toZ"], "toZ", -100000, 100000)
+        buildings.append(entry)
+    return {"assets": assets, "buildings": buildings}
+
+
+# Traffic plan (web/src/engine/trafficplan.js, the Traffic page). Field ranges mirror the JS block definitions.
+TRAFFIC_GROUPS = ("main", "tertiary", "minor", "service")
+TRAFFIC_QUALITIES = ("low", "medium", "high")
+TRAFFIC_PIECES = ("police", "lights", "stop", "closed")
+TRAFFIC_CONDITIONS = {
+    "day": {"days": ("days",)},
+    "time": {"from": ("hour",), "to": ("hour",)},
+    "queue": {"at": ("ref",), "n": ("num", 1, 60), "for": ("num", 0, 600)},
+    "slow": {"in": ("ref",), "kmh": ("num", 1, 60), "for": ("num", 0, 600)},
+    "busy": {"n": ("num", 1, 300), "in": ("ref",)},
+    "stuck": {"in": ("ref",), "s": ("num", 5, 600)},
+}
+TRAFFIC_ACTIONS = {
+    "police": {"at": ("ref",)},
+    "priority": {"at": ("ref",), "who": ("pick", "busiest", "side", "main")},
+    "density": {"in": ("ref",), "pct": ("num", 0, 300)},
+    "limit": {"in": ("ref",), "kmh": ("num", 5, 80)},
+    "close": {"road": ("ref",)},
+    "open": {"road": ("ref",)},
+    "clear": {"s": ("num", 3, 120)},
+    "unjam": {"s": ("num", 3, 60)},
+}
+TRAFFIC_LIMITS = {"zones": 40, "pieces": 120, "rules": 40, "blocks": 8, "days": 8}
+REF_RE = re.compile(r"^[\w*-]{0,40}$")
+DAYS_RE = re.compile(r"^[01]{7}$")          # one 0/1 per day of the week, Monday first
+
+
+def days_field(v, name: str) -> str:
+    if not isinstance(v, str) or not DAYS_RE.match(v):
+        raise BadRequest(f"{name} must be 7 characters of 0/1 (Monday first)")
+    return v
+
+
+def clean_block(b, defs: dict, where: str) -> dict:
+    if not isinstance(b, dict) or b.get("type") not in defs:
+        raise BadRequest(f"{where}: type must be one of {tuple(defs)}")
+    out = {"type": b["type"]}
+    for k, spec in defs[b["type"]].items():
+        name = f"{where}.{k}"
+        if spec[0] == "hour":
+            out[k] = num(b.get(k), name, 0, 24)
+        elif spec[0] == "num":
+            out[k] = num(b.get(k), name, spec[1], spec[2])
+        elif spec[0] == "pick":
+            if b.get(k) not in spec[1:]:
+                raise BadRequest(f"{name} must be one of {spec[1:]}")
+            out[k] = b[k]
+        elif spec[0] == "days":
+            out[k] = days_field(b.get(k), name)
+        else:
+            ref = text(b.get(k), name, 40)
+            if not REF_RE.match(ref):
+                raise BadRequest(f"{name} is not a hotspot or piece id")
+            out[k] = ref
+    return out
+
+
+def clean_traffic(t) -> dict | None:
+    """A level's traffic plan: budgets, densities, limits, busy hours, hotspots, map pieces and rule blocks."""
+    if t is None:
+        return None
+    if not isinstance(t, dict):
+        raise BadRequest("traffic must be an object")
+
+    def table(key, keys, lo, hi):
+        v = t.get(key) or {}
+        if not isinstance(v, dict):
+            raise BadRequest(f"traffic.{key} must be an object")
+        return {k: num(v.get(k), f"traffic.{key}.{k}", lo, hi) for k in keys}
+
+    def items(key):
+        v = t.get(key) or []
+        if not isinstance(v, list) or len(v) > TRAFFIC_LIMITS[key]:
+            raise BadRequest(f"traffic.{key} must be a list of at most {TRAFFIC_LIMITS[key]}")
+        return v
+
+    def ident(v, name):
+        s = text(v, name, 24, required=True)
+        if not REF_RE.match(s) or s == "*":
+            raise BadRequest(f"{name} must be letters, digits, - or _")
+        return s
+
+    def curve(hours, name):
+        if not isinstance(hours, list) or len(hours) != 24:
+            raise BadRequest(f"{name} must be 24 numbers")
+        return [num(h, f"{name}[{i}]", 0, 3) for i, h in enumerate(hours)]
+
+    out = {"version": 1, "budget": table("budget", TRAFFIC_QUALITIES, 0, 200),
+           "okadaShare": num(t.get("okadaShare"), "traffic.okadaShare", 0, 100),
+           "density": table("density", TRAFFIC_GROUPS, 0, 60), "limits": table("limits", TRAFFIC_GROUPS, 5, 80),
+           "speed": table("speed", ("car", "okada"), 30, 200)}
+    # day types (24 busy-ness values each) and which one each day of the week uses; a plan from before the weekly
+    # schedule (one "hours" curve) becomes one "Every day" type
+    raw_days = t.get("days")
+    if raw_days is None and t.get("hours") is not None:
+        raw_days = [{"id": "everyday", "name": "Every day", "hours": t["hours"]}]
+    if not isinstance(raw_days, list) or not 1 <= len(raw_days) <= TRAFFIC_LIMITS["days"]:
+        raise BadRequest(f"traffic.days must be a list of 1-{TRAFFIC_LIMITS['days']} day types")
+    days = []
+    for d in raw_days:
+        if not isinstance(d, dict):
+            raise BadRequest("traffic day type must be an object")
+        days.append({"id": ident(d.get("id"), "day type id"), "name": text(d.get("name"), "day type name", 48),
+                     "hours": curve(d.get("hours"), "day type hours")})
+    ids = [d["id"] for d in days]
+    if len(set(ids)) != len(ids):
+        raise BadRequest("traffic day type ids must be unique")
+    week = t.get("week") or [ids[0]] * 7
+    if not isinstance(week, list) or len(week) != 7 or any(w not in ids for w in week):
+        raise BadRequest("traffic.week must name a day type for each of the 7 days")
+    out["days"], out["week"] = days, list(week)
+    zones = []
+    for z in items("zones"):
+        if not isinstance(z, dict):
+            raise BadRequest("traffic zone must be an object")
+        zones.append({"id": ident(z.get("id"), "zone id"), "name": text(z.get("name"), "zone name", 48),
+                      "x": num(z.get("x"), "zone x", -1e5, 1e5), "z": num(z.get("z"), "zone z", -1e5, 1e5),
+                      "r": num(z.get("r"), "zone radius", 30, 3000), "mult": num(z.get("mult"), "zone strength", 0, 5),
+                      "from": num(z.get("from"), "zone from", 0, 24), "to": num(z.get("to"), "zone to", 0, 24),
+                      "limit": num(z.get("limit", 0), "zone speed limit", 0, 80),
+                      "days": days_field(z.get("days", "1111111"), "zone days")})
+    out["zones"] = zones
+    pieces = []
+    for p in items("pieces"):
+        if not isinstance(p, dict) or p.get("type") not in TRAFFIC_PIECES:
+            raise BadRequest(f"traffic piece type must be one of {TRAFFIC_PIECES}")
+        o = {"id": ident(p.get("id"), "piece id"), "type": p["type"], "name": text(p.get("name"), "piece name", 48),
+             "x": num(p.get("x"), "piece x", -1e5, 1e5), "z": num(p.get("z"), "piece z", -1e5, 1e5)}
+        for k in ("node", "edge"):
+            if p.get(k) is not None:
+                if not isinstance(p[k], int) or isinstance(p[k], bool) or not 0 <= p[k] < 2**53:
+                    raise BadRequest(f"piece {k} must be a road-graph id")
+                o[k] = p[k]
+        if p["type"] == "lights":
+            o["green"] = num(p.get("green", 20), "lights green time", 5, 90)
+        if p["type"] == "closed":
+            o["rulesOnly"] = p.get("rulesOnly") is True
+        pieces.append(o)
+    out["pieces"] = pieces
+    rules = []
+    for r in items("rules"):
+        if not isinstance(r, dict):
+            raise BadRequest("traffic rule must be an object")
+        when, do = r.get("when") or [], r.get("do") or []
+        if not isinstance(when, list) or not isinstance(do, list) or len(when) > 8 or len(do) > 8:
+            raise BadRequest("a rule has at most 8 WHEN and 8 DO blocks")
+        rules.append({"id": ident(r.get("id"), "rule id"), "name": text(r.get("name"), "rule name", 48),
+                      "on": r.get("on") is not False, "hold": num(r.get("hold", 30), "rule hold", 0, 3600),
+                      "when": [clean_block(b, TRAFFIC_CONDITIONS, "WHEN block") for b in when],
+                      "do": [clean_block(b, TRAFFIC_ACTIONS, "DO block") for b in do]})
+    out["rules"] = rules
+    for key in ("zones", "pieces", "rules"):
+        ids = [x["id"] for x in out[key]]
+        if len(set(ids)) != len(ids):
+            raise BadRequest(f"traffic {key} ids must be unique")
+    return out
+
+
+def level_assets(lv: dict) -> set:
+    used = {e.get("asset") for e in lv.get("entities", [])}
+    for v in (lv.get("overrides") or {}).get("assets", {}).values():
+        used |= {v.get("asset")} | {x.get("asset") for x in v.get("variants", [])}
+    return used
+
+
+def clean_level(body: dict, level_id: str, world: str) -> dict:
+    if not isinstance(body, dict):
+        raise BadRequest("level must be an object")
+    ents = body.get("entities", [])
+    if not isinstance(ents, list) or len(ents) > MAX_ENTITIES:
+        raise BadRequest(f"entities must be a list of at most {MAX_ENTITIES}")
+    entities = [clean_entity(e) for e in ents]
+    if len({e["id"] for e in entities}) != len(entities):
+        raise BadRequest("entity ids must be unique")
+    env = body.get("environment") or {}
+    weather = env.get("weather", "cloudy")
+    if weather not in WEATHER:
+        raise BadRequest(f"weather must be one of {WEATHER}")
+    environment = {"time": num(env.get("time", 10), "time", 0, 24), "weather": weather}
+    if env.get("minutesPerHour") is not None:
+        # running clock in Play: real minutes per game hour (0 = the time stays put)
+        environment["minutesPerHour"] = num(env["minutesPerHour"], "minutesPerHour", 0, 120)
+    if env.get("day") is not None:
+        # day of the week Play starts on (0 = Monday); absent = the player's real day
+        d = env["day"]
+        if not isinstance(d, int) or isinstance(d, bool) or not 0 <= d <= 6:
+            raise BadRequest("environment.day must be 0 (Monday) to 6 (Sunday)")
+        environment["day"] = d
+    out = {"version": 1, "id": level_id, "name": text(body.get("name") or level_id, "name", 60, required=True),
+           "world": world, "description": text(body.get("description"), "description", 500),
+           "environment": environment, "entities": entities, "overrides": clean_overrides(body.get("overrides")),
+           "updatedAt": now()}
+    traffic = clean_traffic(body.get("traffic"))
+    if traffic is not None:
+        out["traffic"] = traffic
+    return out
+
+
+@app.get("/api/levels/<world>")
+def list_levels(world: str):
+    check_world(world)
+    out = []
+    for p in sorted((LEVEL_ROOT / world).glob("*.json")):
+        lv = read_json(p, None)
+        if lv:
+            out.append({"id": lv["id"], "name": lv["name"], "entities": len(lv.get("entities", [])),
+                        "updatedAt": lv.get("updatedAt")})
+    return jsonify({"levels": out})
+
+
+@app.get("/api/levels/<world>/<level_id>")
+def get_level(world: str, level_id: str):
+    check_world(world)
+    check_id(level_id)
+    lv = read_json(LEVEL_ROOT / world / f"{level_id}.json", None)
+    if lv is None:
+        if level_id == "main":  # every world has an (initially empty) main level
+            return jsonify(new_level("main", "Main", world))
+        abort(404)
+    return jsonify(lv)
+
+
+@app.put("/api/levels/<world>/<level_id>")
+def put_level(world: str, level_id: str):
+    check_world(world)
+    check_id(level_id)
+    level = clean_level(request.get_json(silent=True), level_id, world)
+    with _lock:
+        write_json(LEVEL_ROOT / world / f"{level_id}.json", level)
+    return jsonify(level)
+
+
+@app.delete("/api/levels/<world>/<level_id>")
+def delete_level(world: str, level_id: str):
+    check_world(world)
+    check_id(level_id)
+    path = LEVEL_ROOT / world / f"{level_id}.json"
+    if not path.exists():
+        abort(404)
+    with _lock:
+        path.unlink()
+    return jsonify({"ok": True})
+
+
+# --------------------------------------------------------------------------- places (3D labels)
+PLACE_KINDS = ("landmark", "district", "street", "poi", "custom")
+DISTRICT_TAGS = {"city", "town", "suburb", "village", "locality", "neighbourhood", "quarter", "hamlet", "farm"}
+
+
+def seed_places(world: str) -> dict:
+    """First load: every named pipeline landmark becomes a place. Street names are derived client-side."""
+    lm = read_json(EXPORT / world / "landmarks.json", {}).get("landmarks", [])
+    places, seen = [], set()
+    for e in lm:
+        if not e.get("name") or e["name"] in seen:
+            continue
+        seen.add(e["name"])
+        cat = e.get("kind", "")
+        kind = ("district" if cat.split("=")[-1] in DISTRICT_TAGS else "poi") if cat.startswith("place=") else "landmark"
+        places.append({"id": e["id"].lower(), "name": e["name"], "kind": kind, "category": cat, "x": e["x"], "z": e["z"],
+                       "height": 30 if kind == "district" else 8, "visible": True, "source": "osm"})
+    return {"version": 1, "world": world, "showStreets": True, "places": places, "updatedAt": now()}
+
+
+def clean_place(p: dict) -> dict:
+    if not isinstance(p, dict):
+        raise BadRequest("place must be an object")
+    kind = p.get("kind", "custom")
+    if kind not in PLACE_KINDS:
+        raise BadRequest(f"place kind must be one of {PLACE_KINDS}")
+    return {"id": check_id(str(p.get("id", ""))), "name": text(p.get("name"), "name", 60, required=True), "kind": kind,
+            "category": text(p.get("category"), "category", 60), "x": num(p.get("x"), "x"), "z": num(p.get("z"), "z"),
+            "height": num(p.get("height", 8), "height", 0, 500), "visible": bool(p.get("visible", True)),
+            "source": "osm" if p.get("source") == "osm" else "custom"}
+
+
+@app.get("/api/places/<world>")
+def get_places(world: str):
+    check_world(world)
+    path = PLACE_ROOT / f"{world}.json"
+    with _lock:
+        data = read_json(path, None)
+        if data is None:
+            data = seed_places(world)
+            if data["places"]:
+                write_json(path, data)
+    return jsonify(data)
+
+
+@app.put("/api/places/<world>")
+def put_places(world: str):
+    check_world(world)
+    body = request.get_json(silent=True) or {}
+    places = body.get("places", [])
+    if not isinstance(places, list) or len(places) > MAX_PLACES:
+        raise BadRequest(f"places must be a list of at most {MAX_PLACES}")
+    cleaned = [clean_place(p) for p in places]
+    if len({p["id"] for p in cleaned}) != len(cleaned):
+        raise BadRequest("place ids must be unique")
+    data = {"version": 1, "world": world, "showStreets": bool(body.get("showStreets", True)), "places": cleaned,
+            "updatedAt": now()}
+    with _lock:
+        write_json(PLACE_ROOT / f"{world}.json", data)
+    return jsonify(data)
+
+
+# --------------------------------------------------------------------------- static (production build)
+@app.get("/")
+@app.get("/<path:path>")
+def static_site(path: str = "index.html"):
+    if path.startswith("api/"):
+        abort(404)
+    for base in (DIST, EXPORT):  # built pages first, then exported world data (/buea/manifest.json ...)
+        f = (base / path).resolve()
+        if base.exists() and f.is_file() and base.resolve() in f.parents:
+            return send_from_directory(base, path)
+    if not DIST.exists() and path == "index.html":
+        return ("Studio API running. Build the pages with `cd web && npm run build`, "
+                "or use `npm run dev` and open http://localhost:5173/"), 200
+    abort(404)
+
+
+if __name__ == "__main__":
+    ap = argparse.ArgumentParser(description="Buea World Studio backend")
+    ap.add_argument("--host", default="127.0.0.1", help="0.0.0.0 to allow other devices on your network")
+    ap.add_argument("--port", type=int, default=8000)
+    ap.add_argument("--debug", action="store_true", help="Flask reloader + debugger (never with --host 0.0.0.0)")
+    a = ap.parse_args()
+    if a.debug and a.host not in ("127.0.0.1", "localhost"):
+        raise SystemExit("Refusing --debug on a public interface: the Werkzeug debugger allows code execution.")
+    if a.host not in ("127.0.0.1", "localhost") and not TOKEN:
+        print("WARNING: listening on the network without STUDIO_TOKEN; anyone on it can edit levels and upload files.")
+    app.run(host=a.host, port=a.port, debug=a.debug, threaded=True)

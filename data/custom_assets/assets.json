@@ -1,0 +1,446 @@
+{
+ "assets": [
+  {
+   "id": "de79bcab",
+   "name": "motorcycle low poly",
+   "category": "vehicle",
+   "file": "de79bcab.glb",
+   "bytes": 217072,
+   "originalBytes": 459856,
+   "optimized": true,
+   "tris": 7749,
+   "bounds": {
+    "min": [
+     -4.466804027557373,
+     -2.4686965942382812,
+     -1.7408004999160767
+    ],
+    "max": [
+     4.572954177856445,
+     2.522709846496582,
+     1.9410459995269775
+    ]
+   },
+   "extensions": [
+    "EXT_meshopt_compression",
+    "KHR_mesh_quantization"
+   ],
+   "createdAt": "2026-10-15T22:32:23+00:00"
+  },
+  {
+   "id": "d8854263",
+   "name": "CameroTaxi",
+   "category": "vehicle",
+   "file": "d8854263.glb",
+   "bytes": 97644,
+   "originalBytes": 197344,
+   "optimized": true,
+   "tris": 2541,
+   "bounds": {
+    "min": [
+     -10.318485260009766,
+     -22.272533416748047,
+     -7.457681179046631
+    ],
+    "max": [
+     96.48574829101562,
+     7.4665021896362305,
+     23.151763916015625
+    ]
+   },
+   "extensions": [
+    "EXT_meshopt_compression",
+    "KHR_materials_emissive_strength",
+    "KHR_materials_specular",
+    "KHR_mesh_quantization"
+   ],
+   "createdAt": "2026-10-16T14:48:52+00:00"
+  },
+  {
+   "id": "a670bc8b",
+   "name": "ToyotaYarisGT",
+   "category": "vehicle",
+   "file": "a670bc8b.glb",
+   "bytes": 96484,
+   "originalBytes": 176504,
+   "optimized": true,
+   "tris": 2183,
+   "bounds": {
+    "min": [
+     -107.96783447265625,
+     -3.4405341148376465,
+     -13.085674285888672
+    ],
+    "max": [
+     7.1277642250061035,
+     57.06465148925781,
+     8.776195526123047
+    ]
+   },
+   "extensions": [
+    "EXT_meshopt_compression",
+    "KHR_materials_emissive_strength",
+    "KHR_materials_specular",
+    "KHR_mesh_quantization"
+   ],
+   "createdAt": "2026-10-16T14:49:34+00:00"
+  },
+  {
+   "id": "07934cb2",
+   "name": "HummerJeep",
+   "category": "vehicle",
+   "file": "07934cb2.glb",
+   "bytes": 113504,
+   "originalBytes": 217940,
+   "optimized": true,
+   "tris": 2966,
+   "bounds": {
+    "min": [
+     -95.37612915039062,
+     -4.180785179138184,
+     -11.367011070251465
+    ],
+    "max": [
+     6.249366760253906,
+     48.050262451171875,
+     2.458556652069092
+    ]
+   },
+   "extensions": [
+    "EXT_meshopt_compression",
+    "KHR_materials_emissive_strength",
+    "KHR_materials_specular",
+    "KHR_mesh_quantization"
+   ],
+   "createdAt": "2026-10-16T14:50:14+00:00"
+  },
+  {
+   "id": "5f7bfd59",
+   "name": "GLE",
+   "category": "vehicle",
+   "file": "5f7bfd59.glb",
+   "bytes": 83924,
+   "originalBytes": 178824,
+   "optimized": true,
+   "tris": 2304,
+   "bounds": {
+    "min": [
+     -55.741580963134766,
+     -7.46738338470459,
+     -13.092058181762695
+    ],
+    "max": [
+     18.38275718688965,
+     67.37872314453125,
+     3.1847007274627686
+    ]
+   },
+   "extensions": [
+    "EXT_meshopt_compression",
+    "KHR_materials_emissive_strength",
+    "KHR_materials_specular",
+    "KHR_mesh_quantization"
+   ],
+   "createdAt": "2026-10-16T14:51:25+00:00"
+  },
+  {
+   "id": "750445a5",
+   "name": "CopCar",
+   "category": "vehicle",
+   "file": "750445a5.glb",
+   "bytes": 93116,
+   "originalBytes": 188428,
+   "optimized": true,
+   "tris": 2365,
+   "bounds": {
+    "min": [
+     -72.90836334228516,
+     -3.173922061920166,
+     -54.159446716308594
+    ],
+    "max": [
+     7.1277642250061035,
+     54.841773986816406,
+     2.8737263679504395
+    ]
+   },
+   "extensions": [
+    "EXT_meshopt_compression",
+    "KHR_materials_emissive_strength",
+    "KHR_materials_specular",
+    "KHR_mesh_quantization"
+   ],
+   "createdAt": "2026-10-16T14:52:33+00:00"
+  },
+  {
+   "id": "0afc6294",
+   "name": "low poly vespa",
+   "category": "vehicle",
+   "file": "0afc6294.glb",
+   "bytes": 188248,
+   "originalBytes": 787800,
+   "optimized": true,
+   "tris": 11092,
+   "bounds": {
+    "min": [
+     -1.0419695377349854,
+     -1.0000009536743164,
+     -3.8450098037719727
+    ],
+    "max": [
+     1.0419694185256958,
+     1.951917290687561,
+     6.110512733459473
+    ]
+   },
+   "extensions": [
+    "EXT_meshopt_compression",
+    "KHR_mesh_quantization"
+   ],
+   "createdAt": "2026-10-17T10:33:30+00:00"
+  },
+  {
+   "id": "9f96539a",
+   "name": "treeType1",
+   "category": "vegetation",
+   "file": "9f96539a.glb",
+   "bytes": 24356,
+   "originalBytes": 72464,
+   "optimized": true,
+   "tris": 730,
+   "bounds": {
+    "min": [
+     -71.71514892578125,
+     -1.862645149230957e-06,
+     -65.31586456298828
+    ],
+    "max": [
+     49.44036102294922,
+     191.99044799804688,
+     68.86003875732422
+    ]
+   },
+   "extensions": [
+    "EXT_meshopt_compression",
+    "KHR_mesh_quantization"
+   ],
+   "createdAt": "2026-10-17T10:34:29+00:00"
+  },
+  {
+   "id": "7fbfc4f3",
+   "name": "treeType2",
+   "category": "vegetation",
+   "file": "7fbfc4f3.glb",
+   "bytes": 19576,
+   "originalBytes": 46020,
+   "optimized": true,
+   "tris": 424,
+   "bounds": {
+    "min": [
+     -40.34961700439453,
+     -1.862645149230957e-07,
+     -35.21196365356445
+    ],
+    "max": [
+     48.6393928527832,
+     138.8140411376953,
+     38.221614837646484
+    ]
+   },
+   "extensions": [
+    "EXT_meshopt_compression",
+    "KHR_mesh_quantization"
+   ],
+   "createdAt": "2026-10-17T10:34:52+00:00"
+  },
+  {
+   "id": "e3262ae6",
+   "name": "treeType3",
+   "category": "vegetation",
+   "file": "e3262ae6.glb",
+   "bytes": 49304,
+   "originalBytes": 111136,
+   "optimized": true,
+   "tris": 1129,
+   "bounds": {
+    "min": [
+     -47.260047912597656,
+     -1.4901161193847656e-06,
+     -48.93122482299805
+    ],
+    "max": [
+     51.05936050415039,
+     187.11305236816406,
+     49.80711364746094
+    ]
+   },
+   "extensions": [
+    "EXT_meshopt_compression",
+    "KHR_mesh_quantization"
+   ],
+   "createdAt": "2026-10-17T10:35:13+00:00"
+  },
+  {
+   "id": "8288d6a6",
+   "name": "treeType4",
+   "category": "vegetation",
+   "file": "8288d6a6.glb",
+   "bytes": 15992,
+   "originalBytes": 34880,
+   "optimized": true,
+   "tris": 342,
+   "bounds": {
+    "min": [
+     -22.89325714111328,
+     0,
+     -23.469867706298828
+    ],
+    "max": [
+     22.51576042175293,
+     125.72728729248047,
+     23.5747013092041
+    ]
+   },
+   "extensions": [
+    "EXT_meshopt_compression",
+    "KHR_mesh_quantization"
+   ],
+   "createdAt": "2026-10-17T10:35:39+00:00"
+  },
+  {
+   "id": "2103a193",
+   "name": "treeType5",
+   "category": "vegetation",
+   "file": "2103a193.glb",
+   "bytes": 14136,
+   "originalBytes": 36564,
+   "optimized": true,
+   "tris": 362,
+   "bounds": {
+    "min": [
+     -31.85946273803711,
+     0,
+     -26.340913772583008
+    ],
+    "max": [
+     37.183074951171875,
+     66.51177215576172,
+     33.4688835144043
+    ]
+   },
+   "extensions": [
+    "EXT_meshopt_compression",
+    "KHR_mesh_quantization"
+   ],
+   "createdAt": "2026-10-17T10:36:09+00:00"
+  },
+  {
+   "id": "c57e1350",
+   "name": "busType2",
+   "category": "vehicle",
+   "file": "c57e1350.glb",
+   "bytes": 37516,
+   "originalBytes": 125324,
+   "optimized": true,
+   "tris": 1701,
+   "bounds": {
+    "min": [
+     -1.9069182872772217,
+     -6.897852420806885,
+     -0.6628300547599792
+    ],
+    "max": [
+     1.9069182872772217,
+     6.800684452056885,
+     3.7412102222442627
+    ]
+   },
+   "extensions": [
+    "EXT_meshopt_compression",
+    "KHR_mesh_quantization"
+   ],
+   "createdAt": "2026-10-17T11:05:53+00:00"
+  },
+  {
+   "id": "92125b6d",
+   "name": "copCarType2",
+   "category": "vehicle",
+   "file": "92125b6d.glb",
+   "bytes": 41612,
+   "originalBytes": 123668,
+   "optimized": true,
+   "tris": 1700,
+   "bounds": {
+    "min": [
+     -1.2910478115081787,
+     0.02751830220222473,
+     -2.2717537879943848
+    ],
+    "max": [
+     1.2848336696624756,
+     2.1451938152313232,
+     2.340787887573242
+    ]
+   },
+   "extensions": [
+    "EXT_meshopt_compression",
+    "KHR_mesh_quantization"
+   ],
+   "createdAt": "2026-10-17T11:31:31+00:00"
+  },
+  {
+   "id": "c0ceb877",
+   "name": "busType1",
+   "category": "vehicle",
+   "file": "c0ceb877.glb",
+   "bytes": 36064,
+   "originalBytes": 103208,
+   "optimized": true,
+   "tris": 1392,
+   "bounds": {
+    "min": [
+     -5.387109279632568,
+     -0.023019909858703613,
+     -11.663572311401367
+    ],
+    "max": [
+     5.503081798553467,
+     10.467568397521973,
+     11.194304466247559
+    ]
+   },
+   "extensions": [
+    "EXT_meshopt_compression",
+    "KHR_mesh_quantization"
+   ],
+   "createdAt": "2026-10-17T11:33:18+00:00"
+  },
+  {
+   "id": "2a12595d",
+   "name": "palmTree",
+   "category": "vegetation",
+   "file": "2a12595d.glb",
+   "bytes": 44996,
+   "originalBytes": 94656,
+   "optimized": true,
+   "tris": 1086,
+   "bounds": {
+    "min": [
+     -1.5406343936920166,
+     0.012374945916235447,
+     -3.2593939304351807
+    ],
+    "max": [
+     5.064266204833984,
+     10.11065673828125,
+     3.124760866165161
+    ]
+   },
+   "extensions": [
+    "EXT_meshopt_compression",
+    "KHR_mesh_quantization"
+   ],
+   "createdAt": "2026-10-30T10:08:26+00:00"
+  }
+ ]
+}

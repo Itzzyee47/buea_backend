@@ -1,0 +1,520 @@
+{
+ "version": 1,
+ "id": "main",
+ "name": "Main",
+ "world": "buea",
+ "description": "",
+ "environment": {
+  "time": 6.75,
+  "weather": "cloudy",
+  "minutesPerHour": 2.0
+ },
+ "entities": [
+  {
+   "id": "3557110a",
+   "type": "label",
+   "name": "Sign",
+   "position": [
+    4942.82,
+    -329.76,
+    1979.8
+   ],
+   "rotation": [
+    0.0,
+    68.0,
+    0.0
+   ],
+   "scale": 10.108,
+   "props": {
+    "billboard": false,
+    "elevation": 2.5,
+    "size": 1.5,
+    "style": "sign",
+    "text": "Welcome to Buea, the city of legendary hospitality."
+   }
+  },
+  {
+   "id": "4f105131",
+   "type": "spawn",
+   "name": "Spawn",
+   "position": [
+    5082.2,
+    null,
+    2033.28
+   ],
+   "rotation": [
+    0.0,
+    -116.8,
+    0.0
+   ],
+   "scale": 1.0,
+   "props": {}
+  },
+  {
+   "id": "62f5642c",
+   "type": "prop",
+   "name": "palmTree",
+   "position": [
+    5077.8,
+    null,
+    2027.81
+   ],
+   "rotation": [
+    0.0,
+    -23.7,
+    0.0
+   ],
+   "scale": 11.613,
+   "asset": "2a12595d",
+   "props": {}
+  }
+ ],
+ "overrides": {
+  "assets": {
+   "banana": {
+    "mode": "hide"
+   },
+   "okada": {
+    "mode": "mix",
+    "variants": [
+     {
+      "mode": "asset",
+      "weight": 70.0,
+      "scale": 0.85,
+      "asset": "de79bcab",
+      "fit": true,
+      "turn": 180
+     },
+     {
+      "mode": "asset",
+      "weight": 30.0,
+      "scale": 0.85,
+      "asset": "0afc6294",
+      "fit": true,
+      "turn": 180
+     }
+    ]
+   },
+   "taxi": {
+    "mode": "mix",
+    "variants": [
+     {
+      "mode": "asset",
+      "weight": 52.0,
+      "scale": 1.0,
+      "asset": "a670bc8b",
+      "fit": true,
+      "turn": 0
+     },
+     {
+      "mode": "asset",
+      "weight": 12.0,
+      "scale": 1.15,
+      "asset": "5f7bfd59",
+      "fit": true,
+      "turn": 0
+     },
+     {
+      "mode": "asset",
+      "weight": 13.0,
+      "scale": 1.15,
+      "asset": "5f7bfd59",
+      "fit": true,
+      "turn": 0
+     },
+     {
+      "mode": "asset",
+      "weight": 22.0,
+      "scale": 1.0,
+      "asset": "d8854263",
+      "fit": true,
+      "turn": 0
+     },
+     {
+      "mode": "asset",
+      "weight": 12.0,
+      "scale": 0.95,
+      "asset": "07934cb2",
+      "fit": true,
+      "turn": 0
+     }
+    ]
+   },
+   "tree_broadleaf": {
+    "mode": "mix",
+    "variants": [
+     {
+      "mode": "asset",
+      "weight": 100.0,
+      "scale": 1.15,
+      "asset": "8288d6a6",
+      "fit": false,
+      "turn": 0
+     }
+    ]
+   },
+   "tree_palm": {
+    "mode": "mix",
+    "variants": [
+     {
+      "mode": "asset",
+      "weight": 100.0,
+      "scale": 1.15,
+      "asset": "2a12595d",
+      "fit": false,
+      "turn": 90
+     }
+    ]
+   }
+  },
+  "buildings": [
+   {
+    "chunk": "c_21_16",
+    "i": 281,
+    "x": 4053.55,
+    "z": 1638.15
+   },
+   {
+    "chunk": "c_21_16",
+    "i": 337,
+    "x": 4095.35,
+    "z": 1630.45
+   }
+  ]
+ },
+ "updatedAt": "2026-11-19T23:25:56+00:00",
+ "traffic": {
+  "version": 1,
+  "budget": {
+   "low": 36.0,
+   "medium": 64.0,
+   "high": 110.0
+  },
+  "okadaShare": 6.0,
+  "density": {
+   "main": 10.0,
+   "tertiary": 6.0,
+   "minor": 2.0,
+   "service": 0.6
+  },
+  "limits": {
+   "main": 60.0,
+   "tertiary": 40.0,
+   "minor": 30.0,
+   "service": 20.0
+  },
+  "speed": {
+   "car": 100.0,
+   "okada": 125.0
+  },
+  "days": [
+   {
+    "id": "weekday",
+    "name": "Weekday",
+    "hours": [
+     0.15,
+     0.1,
+     0.08,
+     0.08,
+     0.12,
+     0.35,
+     0.8,
+     1.5,
+     1.6,
+     1.1,
+     0.95,
+     0.95,
+     1.05,
+     1.05,
+     1.0,
+     1.1,
+     1.35,
+     1.6,
+     1.55,
+     1.15,
+     0.8,
+     0.6,
+     0.4,
+     0.25
+    ]
+   },
+   {
+    "id": "saturday",
+    "name": "Saturday (market day)",
+    "hours": [
+     0.2,
+     0.12,
+     0.1,
+     0.12,
+     0.3,
+     0.7,
+     1.2,
+     1.7,
+     1.8,
+     1.6,
+     1.4,
+     1.3,
+     1.3,
+     1.3,
+     1.3,
+     1.4,
+     1.6,
+     1.7,
+     1.5,
+     1.1,
+     0.8,
+     0.6,
+     0.4,
+     0.3
+    ]
+   },
+   {
+    "id": "sunday",
+    "name": "Sunday",
+    "hours": [
+     0.2,
+     0.12,
+     0.08,
+     0.08,
+     0.08,
+     0.15,
+     0.3,
+     0.5,
+     0.8,
+     1.0,
+     1.0,
+     0.9,
+     1.0,
+     1.1,
+     1.0,
+     1.0,
+     1.1,
+     1.1,
+     1.0,
+     0.9,
+     0.7,
+     0.5,
+     0.35,
+     0.25
+    ]
+   }
+  ],
+  "week": [
+   "weekday",
+   "weekday",
+   "weekday",
+   "weekday",
+   "weekday",
+   "saturday",
+   "sunday"
+  ],
+  "zones": [
+   {
+    "id": "z-mile17",
+    "name": "Mile 17 motor park",
+    "x": 5052.0,
+    "z": 2012.0,
+    "r": 260.0,
+    "mult": 2.0,
+    "from": 5.0,
+    "to": 22.0,
+    "limit": 0.0,
+    "days": "0100110"
+   },
+   {
+    "id": "z-molyko",
+    "name": "Molyko",
+    "x": 2900.0,
+    "z": 1050.0,
+    "r": 450.0,
+    "mult": 1.8,
+    "from": 6.0,
+    "to": 23.0,
+    "limit": 0.0,
+    "days": "1111111"
+   },
+   {
+    "id": "z-ub",
+    "name": "University of Buea",
+    "x": 3538.0,
+    "z": 2180.0,
+    "r": 300.0,
+    "mult": 1.6,
+    "from": 7.0,
+    "to": 20.0,
+    "limit": 0.0,
+    "days": "1111100"
+   },
+   {
+    "id": "z-muea",
+    "name": "Muea market",
+    "x": 5369.0,
+    "z": -298.0,
+    "r": 240.0,
+    "mult": 2.0,
+    "from": 6.0,
+    "to": 19.0,
+    "limit": 25.0,
+    "days": "1111111"
+   },
+   {
+    "id": "z-bueatown",
+    "name": "Buea Town market",
+    "x": -2550.0,
+    "z": 1300.0,
+    "r": 300.0,
+    "mult": 1.6,
+    "from": 6.0,
+    "to": 19.0,
+    "limit": 25.0,
+    "days": "1111111"
+   },
+   {
+    "id": "z-biaka",
+    "name": "Carrefour Biaka",
+    "x": 2048.0,
+    "z": 1081.0,
+    "r": 200.0,
+    "mult": 1.4,
+    "from": 6.0,
+    "to": 21.0,
+    "limit": 0.0,
+    "days": "1111111"
+   },
+   {
+    "id": "z-mile16",
+    "name": "Mile 16 / Bolifamba",
+    "x": 5701.0,
+    "z": 2845.0,
+    "r": 250.0,
+    "mult": 1.3,
+    "from": 6.0,
+    "to": 21.0,
+    "limit": 0.0,
+    "days": "1111111"
+   },
+   {
+    "id": "z-soppo",
+    "name": "Small Soppo",
+    "x": -1452.0,
+    "z": 2381.0,
+    "r": 300.0,
+    "mult": 1.3,
+    "from": 6.0,
+    "to": 20.0,
+    "limit": 0.0,
+    "days": "1111111"
+   },
+   {
+    "id": "z-71fffb75",
+    "name": "BEBS International Bilingual School",
+    "x": 4829.0,
+    "z": 737.0,
+    "r": 93.0,
+    "mult": 1.5,
+    "from": 6.0,
+    "to": 20.0,
+    "limit": 0.0,
+    "days": "1111111"
+   },
+   {
+    "id": "z-b016cd3d",
+    "name": "Carrefour malingo",
+    "x": 3716.0,
+    "z": 1366.0,
+    "r": 107.0,
+    "mult": 1.5,
+    "from": 6.0,
+    "to": 20.0,
+    "limit": 0.0,
+    "days": "1111111"
+   }
+  ],
+  "pieces": [],
+  "rules": [
+   {
+    "id": "r-mile17",
+    "name": "Police when Mile 17 jams",
+    "on": true,
+    "hold": 60.0,
+    "when": [
+     {
+      "type": "queue",
+      "at": "z-mile17",
+      "n": 8.0,
+      "for": 20.0
+     }
+    ],
+    "do": [
+     {
+      "type": "police",
+      "at": "z-mile17"
+     }
+    ]
+   },
+   {
+    "id": "r-molyko",
+    "name": "Thin out Molyko when it crawls",
+    "on": true,
+    "hold": 90.0,
+    "when": [
+     {
+      "type": "slow",
+      "in": "z-molyko",
+      "kmh": 8.0,
+      "for": 30.0
+     }
+    ],
+    "do": [
+     {
+      "type": "density",
+      "in": "z-molyko",
+      "pct": 60.0
+     }
+    ]
+   },
+   {
+    "id": "r-night",
+    "name": "Night: clear stuck vehicles fast",
+    "on": true,
+    "hold": 0.0,
+    "when": [
+     {
+      "type": "time",
+      "from": 21.0,
+      "to": 5.0
+     }
+    ],
+    "do": [
+     {
+      "type": "clear",
+      "s": 10.0
+     }
+    ]
+   },
+   {
+    "id": "r-school",
+    "name": "School run: police at Molyko",
+    "on": true,
+    "hold": 0.0,
+    "when": [
+     {
+      "type": "day",
+      "days": "1111100"
+     },
+     {
+      "type": "time",
+      "from": 7.0,
+      "to": 8.5
+     }
+    ],
+    "do": [
+     {
+      "type": "police",
+      "at": "z-molyko"
+     }
+    ]
+   }
+  ]
+ }
+}
