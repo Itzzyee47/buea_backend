@@ -639,7 +639,7 @@ def clean_traffic(t) -> dict | None:
 
 
 # Story (web/src/engine/story.js, the level editor's Story mode). Fields and ranges mirror the JS definitions.
-STORY_LIMITS = {"cast": 60, "scenes": 60, "steps": 60}
+STORY_LIMITS = {"stories": 20, "cast": 60, "scenes": 60, "steps": 60}
 STORY_TEAMS = ("civilian", "friend", "enemy")
 STORY_CLIP_RE = re.compile(r"^[a-z][a-z0-9_]{0,31}$")          # an animation or character name
 STORY_REF_RE = re.compile(r"^(@(enemy|friend|civilian)|[A-Za-z0-9_-]{0,24})$")   # a team, a cast member or "player"
@@ -709,22 +709,38 @@ def story_name(v, name: str, pattern: re.Pattern) -> str:
     return v
 
 
-def clean_story(s) -> dict | None:
-    """A level's story: its cast, and scenes of steps that start on a condition."""
-    if s is None:
-        return None
-    if not isinstance(s, dict):
-        raise BadRequest("story must be an object")
+def story_items(v, key: str, where: str) -> list:
+    v = v or []
+    if not isinstance(v, list) or len(v) > STORY_LIMITS[key] or not all(isinstance(x, dict) for x in v):
+        raise BadRequest(f"{where} must be a list of at most {STORY_LIMITS[key]} objects")
+    ids = [story_name(x.get("id") or "@", f"{where} id", ID_RE) for x in v]
+    if len(set(ids)) != len(ids):
+        raise BadRequest(f"{where} ids must be unique")
+    return v
 
-    def items(v, key, where):
-        v = v or []
-        if not isinstance(v, list) or len(v) > STORY_LIMITS[key] or not all(isinstance(x, dict) for x in v):
-            raise BadRequest(f"{where} must be a list of at most {STORY_LIMITS[key]} objects")
-        ids = [story_name(x.get("id") or "@", f"{where} id", ID_RE) for x in v]
-        if len(set(ids)) != len(ids):
-            raise BadRequest(f"{where} ids must be unique")
-        return v
 
+def clean_stories(body: dict) -> list:
+    """A level's stories. A level from before there could be several has one "story", without an id."""
+    old = body.get("story")
+    if body.get("stories") is None and old is not None:
+        if not isinstance(old, dict):
+            raise BadRequest("story must be an object")
+        if not old.get("cast") and not old.get("scenes"):
+            return []
+        cast = [c for c in old.get("cast") or [] if isinstance(c, dict)]
+        first = next((c for c in cast if not c.get("hidden")), cast[0] if cast else None)     # its zone: around the first person
+        zone = {"at": first and {"x": first.get("x"), "z": first.get("z")}, "r": 6}
+        return [clean_story({"id": "story", "name": "Story", "zone": zone, **old})]
+    return [clean_story(s) for s in story_items(body.get("stories"), "stories", "stories")]
+
+
+def clean_story(s: dict) -> dict:
+    """One story: the zone where it is offered to the player, its cast, and scenes that start on a condition."""
+    items = story_items
+    zone = s.get("zone") or {}
+    if not isinstance(zone, dict) or not isinstance(zone.get("at") or {}, dict):
+        raise BadRequest("story zone must be {at: {x, z} or null, r}")
+    at = zone.get("at")
     cast = []
     for c in items(s.get("cast"), "cast", "story.cast"):
         if c.get("team") not in STORY_TEAMS:
@@ -748,9 +764,10 @@ def clean_story(s) -> dict | None:
             steps.append(step)
         scenes.append({"id": sc["id"], "name": text(sc.get("name"), "scene name", 60),
                        "start": clean_story_block(sc.get("start"), STORY_CONDITIONS, "scene start"), "steps": steps})
-    if not cast and not scenes:
-        return None
-    return {"version": 1, "cast": cast, "scenes": scenes}
+    return {"id": s["id"], "name": text(s.get("name"), "story name", 60),
+            "zone": {"at": {"x": num(at.get("x"), "story zone x", -1e5, 1e5), "z": num(at.get("z"), "story zone z", -1e5, 1e5)} if at else None,
+                     "r": num(zone.get("r", 6), "story zone radius", 2, 100)},
+            "offer": text(s.get("offer"), "story offer", 300), "cast": cast, "scenes": scenes}
 
 
 def level_assets(lv: dict) -> set:
@@ -790,9 +807,9 @@ def clean_level(body: dict, level_id: str, world: str) -> dict:
     traffic = clean_traffic(body.get("traffic"))
     if traffic is not None:
         out["traffic"] = traffic
-    story = clean_story(body.get("story"))
-    if story is not None:
-        out["story"] = story
+    stories = clean_stories(body)
+    if stories:
+        out["stories"] = stories
     return out
 
 
