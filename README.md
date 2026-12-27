@@ -116,8 +116,9 @@ and `other`.
   `label`, `spawn` and `trigger`.
 - **`overrides`** changes the generated city for this level: swap or hide default assets, and remove or move buildings.
 - **`traffic`** is optional and is usually made on the frontend's Traffic page.
-- **`story`** is optional and is made in the level editor's Story mode: a `cast` of characters and a list of `scenes`,
-  each with a `start` condition and `steps`.
+- **`stories`** is optional and is made in the level editor's Story mode. Each story has the `zone` where the player is
+  offered it, the text of the `offer`, a `cast` of characters, and `scenes` with a `start` condition and `steps`. A level
+  saved with a single `story` is converted.
 
 A level can hold up to 5,000 entities. The `clean_*` functions in `server.py` define every field and limit. The traffic
 limits are repeated in the frontend's `trafficplan.js`, and the story steps in `story.js`, so change both together.
