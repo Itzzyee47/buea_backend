@@ -23,9 +23,10 @@ COPY web/tools/optimize.mjs web/tools/optimize.mjs
 COPY web/package.json web/package.json
 # Seed data: copied to the persistent disk (STUDIO_DATA) on first boot, never over existing files.
 COPY data data
-COPY server.py .
+COPY server.py agent.py ./
 
 EXPOSE 8000
 # Runs as root: Render mounts the persistent disk root-owned, and the API must write to it.
-# One worker on purpose: server.py serialises file writes with an in-process lock (see docs/deployment.md §4).
-CMD ["sh", "-c", "exec gunicorn -w 1 --threads 8 -b 0.0.0.0:${PORT} --timeout 200 --access-logfile - server:app"]
+# One worker on purpose: server.py serialises file writes with an in-process lock (see docs/deployment.md §4), and
+# agent.py keeps connected editors in memory. Those hold up to 52 requests open (MAX_POLLS + MAX_WAITING), so leave threads to spare.
+CMD ["sh", "-c", "exec gunicorn -w 1 --threads 64 -b 0.0.0.0:${PORT} --timeout 200 --access-logfile - server:app"]
