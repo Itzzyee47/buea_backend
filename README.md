@@ -19,7 +19,7 @@ Last reviewed: 27 December 2026.
 | Levels API | Working | Create, read, update and delete, with strict validation of every field |
 | Traffic plans | Working | Stored and validated with each level |
 | Stories | Working | Stored and validated with each level: characters, scenes and steps |
-| Claude Code connection | Working | People connect their own Claude Code to the level editor open in their browser |
+| Claude connection | Working | People connect their own Claude, from the Claude app or Claude Code, to the level editor open in their browser |
 | Places API | Working | 378 named Buea places from OpenStreetMap: 337 landmarks, 29 districts and 12 junctions or squares |
 | Assets API | Working | GLB upload (up to 25 MB), validation, compression, and protection against deleting models in use |
 | Starter content | Minimal | 16 models (10 vehicles, 6 trees) and one level, `main`, with 3 entities |
@@ -94,7 +94,8 @@ addresses and ids, which return a plain 404 page.
 | `DELETE` | `/api/assets/<id>` | Delete a model. Returns 409 if a level uses it, unless `?force=1` |
 | `GET` | `/api/assets/file/<file>` | Download a model |
 | `POST` | `/api/check/level` | Check a level without saving it |
-| `POST` | `/api/mcp` | The address people give to Claude Code |
+| `POST` | `/api/mcp` | The address people give to Claude |
+| `GET`, `POST` | `/api/oauth/...` | Signing in from the Claude app |
 | `POST` | `/api/agent/next`, `/api/agent/result` | Used by the level editor to receive and answer Claude's calls |
 
 The only world today is `buea`. Model categories are `prop`, `building`, `vehicle`, `vegetation`, `sign`, `character`
@@ -127,18 +128,23 @@ and `other`.
 A level can hold up to 5,000 entities. The `clean_*` functions in `server.py` define every field and limit. The traffic
 limits are repeated in the frontend's `trafficplan.js`, and the story steps in `story.js`, so change both together.
 
-## Claude Code connection
+## Claude connection
 
-`agent.py` lets someone's own Claude Code work in the level editor that is open in their browser:
+`agent.py` lets someone's own Claude work in the level editor that is open in their browser:
 
 ```
-Claude Code -- POST /api/mcp --> agent.py <-- POST /api/agent/next, /result -- the editor's tab
+Claude -- POST /api/mcp --> agent.py <-- POST /api/agent/next, /result -- the editor's tab
 ```
 
 - **The tab does the work.** This server only passes tool calls to it and answers back. It stores nothing.
-- **The key is not the studio password.** The browser makes up a secret, and Claude Code gets a key made from it. The key
+- **The key is not the studio password.** The browser makes up a secret, and Claude gets a key made from it. The key
   reaches that person's open editor and nothing else, so anyone can connect without being given `STUDIO_TOKEN`. Saving
   to the site still needs that token in the browser, and a tick from the person.
+- **Two ways to get the key.** In Claude Code people paste a command that contains it. The Claude website and apps get it
+  through `oauth.py`: Claude opens the site's `connect.html`, the person presses Allow, and Claude trades a one-time code
+  for the key. There are no accounts, and nothing is stored. Only Claude's own address and programs on the person's
+  computer can receive a code.
+- **The sign-in needs the site's address.** It is read from `X-Forwarded-Host`, which the site's `/api` forwarding sets.
 - **`/api/mcp` speaks MCP** over Streamable HTTP, both the 2026-07-28 version and the older ones that begin with
   `initialize`.
 - **The tools are described here and run in the frontend,** in `src/pages/agenttools.js`. Change both together.
@@ -151,7 +157,8 @@ Claude Code -- POST /api/mcp --> agent.py <-- POST /api/agent/next, /result -- t
 
 ```
 server.py               The API and its checks
-agent.py                Connects people's Claude Code to their level editor
+agent.py                Connects people's Claude to their level editor
+oauth.py                Lets the Claude website and apps sign in to that connection
 data/levels/buea/       Starter level
 data/places/buea.json   Starter place names
 data/custom_assets/     Starter models and their list

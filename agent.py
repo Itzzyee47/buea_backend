@@ -1,12 +1,13 @@
-"""Connects someone's own Claude Code (or another MCP client) to the level editor that is open in their browser.
+"""Connects someone's own Claude to the level editor that is open in their browser.
 
-    Claude Code --- POST /api/mcp ---> this file <--- POST /api/agent/next, /result --- the editor's tab
+    Claude --- POST /api/mcp ---> this file <--- POST /api/agent/next, /result --- the editor's tab
 
 The editor does the work: it holds the level, the map and the story rules, and every change shows up in the open tab
 with undo. This file only passes tool calls to the tab and answers back, so it stores nothing and never writes a level.
 
-Keys: the browser makes up a secret and polls with it. Claude Code gets "bwe_" + sha256(secret), which can send calls to
-that one tab and nothing else. It is not the studio password: saving happens in the tab, with the tab's own password.
+Keys: the browser makes up a secret and polls with it. Claude gets "bwe_" + sha256(secret), which can send calls to that
+one tab and nothing else. In Claude Code people paste the key; the Claude apps get it through a sign-in page (oauth.py).
+It is not the studio password: saving happens in the tab, with the tab's own password.
 
 Everything lives in memory, in one process (see the Dockerfile: one worker). After a restart the tab polls again and the
 same key keeps working. The tools below are run by web page code: src/pages/agent.js in the frontend repository. Change
@@ -28,6 +29,7 @@ MODERN = "2026-07-28"                                   # every request stands a
 LEGACY = ("2025-11-25", "2025-06-18", "2025-03-26")     # starts with an "initialize" handshake
 SERVER = {"name": "buea-level-editor", "title": "Buea level editor", "version": "1.0.0"}
 
+CLAUDE_ORIGINS = ("https://claude.ai", "https://claude.com")
 KEY_RE = re.compile(r"^bwe_[0-9a-f]{64}$")
 SECRET_RE = re.compile(r"^[A-Za-z0-9_-]{40,64}$")
 MAX_BODY = 4 * 1024 * 1024
@@ -229,7 +231,8 @@ class Relay:
                 tab = self.tabs.get(key)
                 if not self._online(tab):
                     raise Refused("The level editor is not connected. Ask the user to open the level editor in the browser "
-                                  "where they made this key, and to check that Connect Claude is on.")
+                                  "where they connected Claude, and to check that Connect Claude is on. If they made a new key "
+                                  "since, they must connect Claude again.")
                 if len(tab["calls"]) >= MAX_CALLS:
                     raise Refused("Too many calls at once. Wait for the earlier ones.")
                 call = {"id": uuid.uuid4().hex, "tool": name, "args": args, "taken": False, "answer": None}
@@ -260,6 +263,12 @@ relay = Relay()
 def bearer() -> str:
     kind, _, value = request.headers.get("Authorization", "").partition(" ")
     return value.strip() if kind.lower() == "bearer" else ""
+
+
+def tab_key() -> str | None:
+    """The key that belongs to the secret a browser sent."""
+    secret = bearer()
+    return "bwe_" + hashlib.sha256(secret.encode()).hexdigest() if SECRET_RE.match(secret) else None
 
 
 def body_object():
@@ -296,11 +305,8 @@ def clean_content(items) -> list | None:
     return out
 
 
-def register(app, allowed_origins) -> None:
-    def tab_key() -> str | None:
-        secret = bearer()
-        return "bwe_" + hashlib.sha256(secret.encode()).hexdigest() if SECRET_RE.match(secret) else None
-
+def register(app, allowed_origins, sign_in) -> None:
+    """sign_in(): the WWW-Authenticate header that tells Claude where people sign in."""
     @app.post("/api/agent/next")
     def agent_next():
         key, body = tab_key(), body_object()
@@ -322,7 +328,7 @@ def register(app, allowed_origins) -> None:
     @app.get("/api/mcp")
     @app.delete("/api/mcp")
     def mcp_no_stream():
-        return jsonify({"error": "Only POST: this is an MCP address for Claude Code."}), 405, {"Allow": "POST"}
+        return jsonify({"error": "This address is for Claude. Add it there as a custom connector."}), 405, {"Allow": "POST"}
 
     @app.post("/api/mcp")
     def mcp():
@@ -331,11 +337,11 @@ def register(app, allowed_origins) -> None:
                             "error": {"code": code, "message": message, **({"data": data} if data else {})}}), status
 
         origin = request.headers.get("Origin")
-        if origin and origin not in allowed_origins:           # another website, using somebody's browser
+        if origin and origin not in allowed_origins and origin not in CLAUDE_ORIGINS:   # another site, in somebody's browser
             return fail(-32600, "This address is not for web pages.", 403)
         key = bearer()
         if not KEY_RE.match(key):
-            return fail(-32600, "Missing or wrong key. Copy the command from Connect Claude in the level editor.", 401)
+            return *fail(-32600, "Not connected. Use Connect Claude in the level editor.", 401), {"WWW-Authenticate": sign_in()}
         msg = body_object()
         if msg is None or msg.get("jsonrpc") != "2.0" or not isinstance(msg.get("method"), str):
             return fail(-32600, "Expected one JSON-RPC message.", 400)
