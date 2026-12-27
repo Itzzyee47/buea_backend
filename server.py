@@ -26,6 +26,8 @@ from pathlib import Path
 
 from flask import Flask, abort, jsonify, request, send_from_directory
 
+import agent
+
 ROOT = Path(__file__).resolve().parent
 SEED = ROOT / "data"
 # STUDIO_DATA points the store at a persistent disk in production (Render: /var/data); default is ./data.
@@ -82,6 +84,7 @@ app = Flask(__name__, static_folder=None)
 app.config["MAX_CONTENT_LENGTH"] = MAX_UPLOAD_MB * 1024 * 1024
 _lock = threading.Lock()
 TOKEN = os.environ.get("STUDIO_TOKEN")
+OPEN_POSTS = ("/api/mcp", "/api/agent/next", "/api/agent/result", "/api/check/level")
 ALLOWED_ORIGINS = {o for o in os.environ.get("STUDIO_ORIGINS", "").split(",") if o}
 
 
@@ -114,6 +117,8 @@ def _headers(resp):
 
 @app.before_request
 def _auth():
+    if request.path in OPEN_POSTS:      # these never write to the store
+        return None
     if request.method in ("POST", "PUT", "DELETE") and TOKEN:
         if request.headers.get("Authorization") != f"Bearer {TOKEN}":
             return jsonify({"error": "Missing or wrong studio token."}), 401
@@ -791,6 +796,17 @@ def clean_level(body: dict, level_id: str, world: str) -> dict:
     return out
 
 
+@app.post("/api/check/level")
+def check_level():
+    """What saving would say about a level, without saving it: the cleaned level, or the reason it is refused."""
+    if (request.content_length or 0) > agent.MAX_BODY:
+        raise BadRequest("level is too large to check")
+    body = request.get_json(silent=True)
+    if not isinstance(body, dict):
+        raise BadRequest("level must be an object")
+    return jsonify(clean_level(body, check_id(str(body.get("id", ""))), check_world(str(body.get("world", "")))))
+
+
 @app.get("/api/levels/<world>")
 def list_levels(world: str):
     check_world(world)
@@ -897,6 +913,9 @@ def put_places(world: str):
     with _lock:
         write_json(PLACE_ROOT / f"{world}.json", data)
     return jsonify(data)
+
+
+agent.register(app, ALLOWED_ORIGINS)    # /api/mcp and /api/agent: Claude Code and the level editor
 
 
 # --------------------------------------------------------------------------- static (production build)
