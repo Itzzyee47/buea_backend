@@ -23,7 +23,7 @@ COPY web/tools/optimize.mjs web/tools/optimize.mjs
 COPY web/package.json web/package.json
 # Seed data: copied to the persistent disk (STUDIO_DATA) on first boot, never over existing files.
 COPY data data
-COPY server.py agent.py ./
+COPY server.py agent.py oauth.py ./
 
 EXPOSE 8000
 # Runs as root: Render mounts the persistent disk root-owned, and the API must write to it.

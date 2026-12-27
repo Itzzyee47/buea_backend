@@ -27,6 +27,7 @@ from pathlib import Path
 from flask import Flask, abort, jsonify, request, send_from_directory
 
 import agent
+import oauth
 
 ROOT = Path(__file__).resolve().parent
 SEED = ROOT / "data"
@@ -84,7 +85,8 @@ app = Flask(__name__, static_folder=None)
 app.config["MAX_CONTENT_LENGTH"] = MAX_UPLOAD_MB * 1024 * 1024
 _lock = threading.Lock()
 TOKEN = os.environ.get("STUDIO_TOKEN")
-OPEN_POSTS = ("/api/mcp", "/api/agent/next", "/api/agent/result", "/api/check/level")
+OPEN_POSTS = ("/api/mcp", "/api/agent/next", "/api/agent/result", "/api/check/level",
+              "/api/oauth/register", "/api/oauth/approve", "/api/oauth/token")
 ALLOWED_ORIGINS = {o for o in os.environ.get("STUDIO_ORIGINS", "").split(",") if o}
 
 
@@ -932,7 +934,8 @@ def put_places(world: str):
     return jsonify(data)
 
 
-agent.register(app, ALLOWED_ORIGINS)    # /api/mcp and /api/agent: Claude Code and the level editor
+agent.register(app, ALLOWED_ORIGINS, oauth.challenge_header)    # /api/mcp and /api/agent: Claude and the level editor
+oauth.register(app)                                             # /api/oauth: signing in from the Claude apps
 
 
 # --------------------------------------------------------------------------- static (production build)
