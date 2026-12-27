@@ -18,6 +18,7 @@ Last reviewed: 27 December 2026.
 | --- | --- | --- |
 | Levels API | Working | Create, read, update and delete, with strict validation of every field |
 | Traffic plans | Working | Stored and validated with each level |
+| Stories | Working | Stored and validated with each level: characters, scenes and steps |
 | Places API | Working | 378 named Buea places from OpenStreetMap: 337 landmarks, 29 districts and 12 junctions or squares |
 | Assets API | Working | GLB upload (up to 25 MB), validation, compression, and protection against deleting models in use |
 | Starter content | Minimal | 16 models (10 vehicles, 6 trees) and one level, `main`, with 3 entities |
@@ -115,9 +116,11 @@ and `other`.
   `label`, `spawn` and `trigger`.
 - **`overrides`** changes the generated city for this level: swap or hide default assets, and remove or move buildings.
 - **`traffic`** is optional and is usually made on the frontend's Traffic page.
+- **`story`** is optional and is made in the level editor's Story mode: a `cast` of characters and a list of `scenes`,
+  each with a `start` condition and `steps`.
 
 A level can hold up to 5,000 entities. The `clean_*` functions in `server.py` define every field and limit. The traffic
-limits are repeated in the frontend's `trafficplan.js`, so change both together.
+limits are repeated in the frontend's `trafficplan.js`, and the story steps in `story.js`, so change both together.
 
 ## Repository layout
 

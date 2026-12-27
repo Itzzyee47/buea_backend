@@ -633,6 +633,121 @@ def clean_traffic(t) -> dict | None:
     return out
 
 
+# Story (web/src/engine/story.js, the level editor's Story mode). Fields and ranges mirror the JS definitions.
+STORY_LIMITS = {"cast": 60, "scenes": 60, "steps": 60}
+STORY_TEAMS = ("civilian", "friend", "enemy")
+STORY_CLIP_RE = re.compile(r"^[a-z][a-z0-9_]{0,31}$")          # an animation or character name
+STORY_REF_RE = re.compile(r"^(@(enemy|friend|civilian)|[A-Za-z0-9_-]{0,24})$")   # a team, a cast member or "player"
+STORY_CONDITIONS = {
+    "start": {},
+    "after": {"scene": ("ref",)},
+    "reach": {"at": ("place",), "r": ("num", 1, 200)},
+    "meet": {"who": ("ref",), "r": ("num", 1, 100)},
+    "arrive": {"who": ("ref",), "at": ("place",), "r": ("num", 1, 100)},
+    "down": {"who": ("ref",)},
+    "drive": {},
+    "time": {"s": ("num", 0, 3600)},
+    "playerdown": {},
+}
+STORY_STEPS = {
+    "say": {"who": ("ref",), "text": ("text", 200), "s": ("num", 0, 60)},
+    "act": {"who": ("ref",), "clip": ("clip",), "s": ("num", 0.5, 600)},
+    "face": {"who": ("ref",), "target": ("ref",)},
+    "move": {"who": ("ref",), "at": ("place",), "run": ("bool",)},
+    "follow": {"who": ("ref",), "target": ("ref",)},
+    "stay": {"who": ("ref",)},
+    "enter": {"who": ("ref",)},
+    "leave": {"who": ("ref",)},
+    "attack": {"who": ("ref",), "target": ("ref",)},
+    "guard": {"who": ("ref",), "at": ("place",), "r": ("num", 2, 100)},
+    "cease": {"who": ("ref",)},
+    "goal": {"text": ("text", 120), "until": ("cond",), "limit": ("num", 0, 3600)},
+    "message": {"text": ("text", 200), "s": ("num", 0.5, 60)},
+    "wait": {"s": ("num", 0, 600)},
+    "weather": {"time": ("num", 0, 24), "weather": ("pick", *WEATHER)},
+    "win": {"text": ("text", 200)},
+    "fail": {"text": ("text", 200)},
+}
+
+
+def clean_story_block(b, defs: dict, where: str) -> dict:
+    """One condition or step. Unfinished ones (no place or person chosen yet) are kept, so work can be saved."""
+    if not isinstance(b, dict) or str(b.get("type")) not in defs:
+        raise BadRequest(f"{where}: type must be one of {tuple(defs)}")
+    out = {"type": str(b["type"])}
+    for k, spec in defs[out["type"]].items():
+        name, v = f"{where}.{k}", b.get(k)
+        if spec[0] == "num":
+            out[k] = num(v, name, spec[1], spec[2])
+        elif spec[0] == "text":
+            out[k] = text(v, name, spec[1])
+        elif spec[0] == "bool":
+            out[k] = v is True
+        elif spec[0] == "pick":
+            if v not in spec[1:]:
+                raise BadRequest(f"{name} must be one of {spec[1:]}")
+            out[k] = v
+        elif spec[0] == "place":
+            if v is not None and not isinstance(v, dict):
+                raise BadRequest(f"{name} must be a place {{x, z}} or null")
+            out[k] = v and {"x": num(v.get("x"), f"{name}.x", -1e5, 1e5), "z": num(v.get("z"), f"{name}.z", -1e5, 1e5)} or None
+        elif spec[0] == "cond":
+            out[k] = clean_story_block(v, STORY_CONDITIONS, name)
+        else:
+            out[k] = story_name(v or "", name, STORY_CLIP_RE if spec[0] == "clip" else STORY_REF_RE)
+    return out
+
+
+def story_name(v, name: str, pattern: re.Pattern) -> str:
+    if not isinstance(v, str) or not pattern.match(v):
+        raise BadRequest(f"{name} is not a valid name")
+    return v
+
+
+def clean_story(s) -> dict | None:
+    """A level's story: its cast, and scenes of steps that start on a condition."""
+    if s is None:
+        return None
+    if not isinstance(s, dict):
+        raise BadRequest("story must be an object")
+
+    def items(v, key, where):
+        v = v or []
+        if not isinstance(v, list) or len(v) > STORY_LIMITS[key] or not all(isinstance(x, dict) for x in v):
+            raise BadRequest(f"{where} must be a list of at most {STORY_LIMITS[key]} objects")
+        ids = [story_name(x.get("id") or "@", f"{where} id", ID_RE) for x in v]
+        if len(set(ids)) != len(ids):
+            raise BadRequest(f"{where} ids must be unique")
+        return v
+
+    cast = []
+    for c in items(s.get("cast"), "cast", "story.cast"):
+        if c.get("team") not in STORY_TEAMS:
+            raise BadRequest(f"story character team must be one of {STORY_TEAMS}")
+        if c["id"] == "player" or len(c["id"]) > 24:
+            raise BadRequest("story character ids are at most 24 characters and can't be 'player'")
+        cast.append({"id": c["id"], "name": text(c.get("name"), "character name", 40),
+                     "look": story_name(c.get("look"), "character look", STORY_CLIP_RE), "team": c["team"],
+                     "x": num(c.get("x"), "character x", -1e5, 1e5), "z": num(c.get("z"), "character z", -1e5, 1e5),
+                     "yaw": num(c.get("yaw", 0), "character yaw", -720, 720),
+                     "idle": story_name(c.get("idle", "idle"), "character idle", STORY_CLIP_RE),
+                     "armed": c.get("armed") is True, "health": num(c.get("health", 100), "character health", 1, 10000),
+                     "hidden": c.get("hidden") is True})
+    scenes = []
+    for sc in items(s.get("scenes"), "scenes", "story.scenes"):
+        steps = []
+        for st in items(sc.get("steps"), "steps", "scene steps"):
+            step = {"id": st["id"], **clean_story_block(st, STORY_STEPS, "story step")}
+            if st.get("with") is True:
+                step["with"] = True
+            steps.append(step)
+        scenes.append({"id": sc["id"], "name": text(sc.get("name"), "scene name", 60),
+                       "start": clean_story_block(sc.get("start"), STORY_CONDITIONS, "scene start"), "steps": steps})
+    if not cast and not scenes:
+        return None
+    return {"version": 1, "cast": cast, "scenes": scenes}
+
+
 def level_assets(lv: dict) -> set:
     used = {e.get("asset") for e in lv.get("entities", [])}
     for v in (lv.get("overrides") or {}).get("assets", {}).values():
@@ -670,6 +785,9 @@ def clean_level(body: dict, level_id: str, world: str) -> dict:
     traffic = clean_traffic(body.get("traffic"))
     if traffic is not None:
         out["traffic"] = traffic
+    story = clean_story(body.get("story"))
+    if story is not None:
+        out["story"] = story
     return out
 
 
