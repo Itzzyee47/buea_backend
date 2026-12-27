@@ -157,8 +157,8 @@ class Relay:
         for key in [k for k, t in self.tabs.items() if t["seen"] < old and not t["polling"] and not t["calls"]]:
             del self.tabs[key]
 
-    def next(self, key: str, tab_id: str, takeover: bool) -> dict:
-        """The tab asks for its next call, and waits a while for one."""
+    def next(self, key: str, tab_id: str, takeover: bool, wait: bool = True) -> dict:
+        """The tab asks for its next call, and waits a while for one. Its first request doesn't wait: it only connects."""
         with self.cond:
             tab = self.tabs.get(key)
             if tab is None:
@@ -174,9 +174,8 @@ class Relay:
             tab["seen"] = time.monotonic()
             tab["turn"] = turn = tab["turn"] + 1                # an older poll must not take a call nobody will read
             self.cond.notify_all()                              # a call may be waiting for the tab to come back
-            until = time.monotonic() + POLL_S
-            if self.polls >= MAX_POLLS:
-                until = 0.0
+            full = self.polls >= MAX_POLLS
+            until = time.monotonic() + (POLL_S if wait and not full else 0)
             self.polls += 1
             tab["polling"] += 1
             try:
@@ -191,7 +190,7 @@ class Relay:
                             return {"call": {"id": c["id"], "tool": c["tool"], "args": c["args"]}}
                     left = until - time.monotonic()
                     if left <= 0:
-                        return {"call": None, **({} if until else {"retry": 3})}
+                        return {"call": None, **({"retry": 3} if full else {})}
                     self.cond.wait(left)
             finally:
                 self.polls -= 1
@@ -310,7 +309,7 @@ def register(app, allowed_origins) -> None:
         if body.get("leave") is True:
             relay.leave(key, body["tab"])
             return jsonify({"call": None})
-        return jsonify(relay.next(key, body["tab"], body.get("takeover") is True))
+        return jsonify(relay.next(key, body["tab"], body.get("takeover") is True, body.get("hello") is not True))
 
     @app.post("/api/agent/result")
     def agent_result():
