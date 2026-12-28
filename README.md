@@ -90,7 +90,8 @@ addresses and ids, which return a plain 404 page.
 | `PUT` | `/api/places/<world>` | Replace all the places |
 | `GET` | `/api/assets` | List models |
 | `POST` | `/api/assets` | Upload a model: form fields `file`, `name`, `category`, and `optimize=0` to skip compression |
-| `PUT` | `/api/assets/<id>` | Change a model's name or category |
+| `POST` | `/api/characters` | Save a character made on the Assets page: `{"name", "recipe"}`. It becomes an asset with a `recipe` and no file |
+| `PUT` | `/api/assets/<id>` | Change a model's name or category, or a character's recipe |
 | `DELETE` | `/api/assets/<id>` | Delete a model. Returns 409 if a level uses it, unless `?force=1` |
 | `GET` | `/api/assets/file/<file>` | Download a model |
 | `POST` | `/api/check/level` | Check a level without saving it |
