@@ -1,0 +1,320 @@
+"""python -m unittest discover tests      (Google itself is replaced by a stand-in; nothing leaves the computer)"""
+import base64
+import http.server
+import importlib
+import io
+import json
+import os
+import shutil
+import sqlite3
+import struct
+import sys
+import tempfile
+import threading
+import unittest
+import zipfile
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+MODULES = ("accounts", "agent", "backup", "oauth", "server", "store")
+SETTINGS = ("GOOGLE_CLIENT_ID", "STUDIO_ADMIN_EMAIL", "STUDIO_SIGNUP", "STUDIO_TOKEN", "BACKUP_ENDPOINT", "BACKUP_BUCKET",
+            "BACKUP_KEY_ID", "BACKUP_SECRET")
+ACCOUNTS = {"GOOGLE_CLIENT_ID": "client", "STUDIO_ADMIN_EMAIL": "Boss@gmail.com", "STUDIO_SIGNUP": "open", "STUDIO_TOKEN": "secret"}
+PASSWORD = {"Authorization": "Bearer secret"}
+
+
+def level(name="A level", entities=0, **kw):
+    return {"name": name, "entities": [{"id": f"e{i}", "type": "spawn", "position": [i, None, 0]} for i in range(entities)], **kw}
+
+
+def glb():
+    head = b'{"asset":{"version":"2.0"}}'
+    head += b" " * (-len(head) % 4)
+    return struct.pack("<4sIIII", b"glTF", 2, 20 + len(head), len(head), 0x4E4F534A) + head
+
+
+class Case(unittest.TestCase):
+    settings = ACCOUNTS
+
+    def setUp(self):
+        self.data = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.data)
+        self.start()
+
+    def start(self, **more):
+        """(Re)starts the server on the same data."""
+        for k in SETTINGS:
+            os.environ.pop(k, None)
+        os.environ.update(self.settings, STUDIO_DATA=str(self.data), **more)
+        for m in MODULES:
+            sys.modules.pop(m, None)
+        self.server = importlib.import_module("server")
+        self.store, self.accounts = sys.modules["store"], sys.modules["accounts"]
+        self.accounts.verify_google = lambda c: json.loads(base64.b64decode(c)) if c.startswith("ey") else None
+
+    def visitor(self):
+        return self.server.app.test_client()
+
+    def person(self, email, sub=None, status=200, **claims):
+        c = self.visitor()
+        claims = {"sub": sub or f"id-{email}", "email": email, "email_verified": True, "name": email.split("@")[0], **claims}
+        r = c.post("/api/auth/google", json={"credential": base64.b64encode(json.dumps(claims).encode()).decode()})
+        self.assertEqual(r.status_code, status, r.text)
+        return c
+
+    def put(self, c, level_id, body, status=200, **kw):
+        r = c.put(f"/api/levels/buea/{level_id}", json=body, **kw)
+        self.assertEqual(r.status_code, status, r.text)
+        return r.json
+
+    def ids(self, c):
+        return {lv["id"] for lv in c.get("/api/levels/buea").json["levels"]}
+
+
+class Password(Case):
+    """Before accounts are set up, everything works as it did."""
+    settings = {"STUDIO_TOKEN": "secret"}
+
+    def test_as_before(self):
+        c = self.visitor()
+        self.put(c, "x", level(), 401)
+        self.put(c, "x", level(), 401, headers={"Authorization": "Bearer wrong"})
+        self.put(c, "x", level(), headers=PASSWORD)
+        self.assertEqual(self.ids(c), {"main", "x"})                       # public at once
+        self.assertEqual(c.get("/api/auth/me").json, {"clientId": None, "user": None, "admin": False, "signup": False})
+        self.assertEqual(c.post("/api/auth/google", json={"credential": "ey"}).status_code, 404)
+
+    def test_new_level_does_not_replace(self):
+        c = self.visitor()
+        saved = self.put(c, "x", level(entities=3), headers=PASSWORD)
+        self.put(c, "x", level(), 409, headers=PASSWORD)
+        self.assertEqual(len(c.get("/api/levels/buea/x").json["entities"]), 3)
+        self.put(c, "x", {**saved, "name": "Renamed"}, headers=PASSWORD)
+
+    def test_history_and_bin(self):
+        c = self.visitor()
+        lv = self.put(c, "x", level(entities=3), headers=PASSWORD)
+        for i in range(25):
+            lv = self.put(c, "x", {**lv, "name": f"v{i}", "entities": []}, headers=PASSWORD)
+            if i == 4:
+                n = c.get("/api/levels/buea/x/versions", headers=PASSWORD).json["versions"][-1]["n"]
+                back = c.post("/api/levels/buea/x/restore", json={"version": n}, headers=PASSWORD).json
+                self.assertEqual(len(back["entities"]), 3)
+        self.assertEqual(c.get("/api/levels/buea/x/versions").status_code, 403)
+        self.assertEqual(len(c.get("/api/levels/buea/x/versions", headers=PASSWORD).json["versions"]), 20)
+        self.assertEqual(c.delete("/api/levels/buea/x", headers=PASSWORD).status_code, 200)
+        self.assertEqual(c.get("/api/levels/buea/x").status_code, 404)
+        self.assertEqual(c.get("/api/bin", headers=PASSWORD).json["levels"][0]["name"], "v24")
+        self.put(c, "x", level(), 409, headers=PASSWORD)
+        self.assertEqual(c.post("/api/levels/buea/x/restore", headers=PASSWORD).json["name"], "v24")
+        self.assertEqual(c.get("/api/levels/buea/x").json["name"], "v24")
+        self.assertEqual(c.post("/api/levels/buea/x/restore", json={"version": "1"}, headers=PASSWORD).status_code, 400)
+
+    def test_deleted_starter_level_stays_deleted(self):
+        c = self.visitor()
+        self.assertEqual(c.delete("/api/levels/buea/main", headers=PASSWORD).status_code, 200)
+        self.start()
+        c = self.visitor()
+        self.assertEqual(self.ids(c), set())
+        self.assertEqual(c.get("/api/levels/buea/main").json["entities"], [])
+        self.put(c, "main", level("Main"), 409, headers=PASSWORD)
+        with self.store.db() as db:
+            db.execute("UPDATE levels SET deleted_at = '2020-01-01T00:00:00+00:00'")
+        self.start()
+        self.assertEqual(self.visitor().get("/api/bin", headers=PASSWORD).json["levels"], [])
+        self.assertEqual(self.ids(self.visitor()), set())
+
+
+class Accounts(Case):
+    def test_password_ends_with_the_admin(self):
+        c = self.visitor()
+        self.put(c, "old", level(), headers=PASSWORD)
+        self.person("ann@gmail.com")
+        self.put(c, "old2", level(), headers=PASSWORD)                     # a builder's sign-in doesn't end it
+        boss = self.person("boss@gmail.com")
+        self.assertTrue(boss.get("/api/auth/me").json["admin"])
+        self.put(c, "old3", level(), 401, headers=PASSWORD)
+        self.assertTrue(all(lv["mine"] for lv in boss.get("/api/levels/buea").json["levels"]))
+        self.start()                                                       # and it stays that way
+        self.put(self.visitor(), "old3", level(), 401, headers=PASSWORD)
+
+    def test_nobody_else_becomes_admin(self):
+        def admin(*a, **kw):
+            return self.person(*a, **kw).get("/api/auth/me").json["admin"]
+        self.assertFalse(admin("boss@gmail.com", "a", email_verified=False))
+        self.assertFalse(admin("ann@gmail.com", "b"))
+        self.assertTrue(admin("boss@gmail.com", "c"))
+        self.assertFalse(admin("boss@gmail.com", "d"))                     # same address, another Google account
+        self.assertTrue(admin("renamed@gmail.com", "c"))                   # the account, not the address
+
+    def test_sign_in_and_out(self):
+        self.assertEqual(self.visitor().post("/api/auth/google", json={"credential": "nonsense"}).status_code, 401)
+        self.assertEqual(self.visitor().post("/api/auth/google", json=[1]).status_code, 401)
+        ann = self.person("ann@gmail.com")
+        cookie = ann.get_cookie("buea_session", path="/api")
+        self.assertTrue(cookie.http_only)
+        self.assertEqual(cookie.same_site, "Lax")
+        self.put(ann, "x", level(), 401, headers={"Sec-Fetch-Site": "cross-site"})
+        with self.store.db() as c:
+            self.assertNotIn(cookie.value, str([tuple(r) for r in c.execute("SELECT * FROM sessions")]))
+        ann.post("/api/auth/signout")
+        ann.set_cookie("buea_session", cookie.value, path="/api")
+        self.put(ann, "x", level(), 401)
+
+    def test_suspended(self):
+        ann = self.person("ann@gmail.com")
+        with self.store.db() as c:
+            c.execute("UPDATE users SET status = 'suspended'")
+        self.put(ann, "x", level(), 401)
+        self.person("ann@gmail.com", status=403)
+
+    def test_sign_up_closed(self):
+        self.settings = {k: v for k, v in ACCOUNTS.items() if k != "STUDIO_SIGNUP"}
+        self.start()
+        self.person("ann@gmail.com", status=403)
+        self.person("boss@gmail.com")
+
+    def test_private_levels(self):
+        boss, ann, bob, visitor = self.person("boss@gmail.com"), self.person("ann@gmail.com"), self.person("bob@gmail.com"), self.visitor()
+        lv = self.put(ann, "a", level())
+        for other in (bob, visitor):
+            self.assertNotIn("a", self.ids(other))
+            self.assertEqual(other.get("/api/levels/buea/a").status_code, 404)
+        self.assertEqual(bob.get("/api/levels/buea/a/versions").status_code, 404)
+        self.assertIn("a", self.ids(boss))
+        self.put(bob, "a", lv, 403)
+        self.put(bob, "main", {**lv}, 403)
+        self.assertEqual(bob.delete("/api/levels/buea/a").status_code, 404)
+        self.assertEqual(ann.put("/api/levels/buea/a/state", json={"state": "link"}).json["state"], "link")
+        self.assertEqual(visitor.get("/api/levels/buea/a").status_code, 200)
+        self.assertNotIn("a", self.ids(visitor))
+        self.assertEqual(bob.delete("/api/levels/buea/a").status_code, 403)
+        self.assertEqual(bob.put("/api/levels/buea/a/state", json={"state": "private"}).status_code, 403)
+        self.assertEqual(bob.post("/api/levels/buea/a/restore").status_code, 403)
+        self.assertEqual(visitor.put("/api/levels/buea/a/state", json={"state": "private"}).status_code, 401)
+
+    def test_publishing_needs_approval_every_time(self):
+        boss, ann, visitor = self.person("boss@gmail.com"), self.person("ann@gmail.com"), self.visitor()
+        lv = self.put(ann, "a", level("First"))
+        self.assertEqual(ann.put("/api/levels/buea/a/state", json={"state": "published"}).json, {"state": "private", "waiting": True})
+        self.assertNotIn("a", self.ids(visitor))
+        boss.put("/api/levels/buea/a/state", json={"state": "published"})
+        self.assertIn("a", self.ids(visitor))
+        for i in range(25):                                                # the approved version outlives the last 20
+            lv = self.put(ann, "a", {**lv, "name": f"Rude {i}"})
+        self.assertEqual(visitor.get("/api/levels/buea/a").json["name"], "First")
+        self.assertEqual([x["name"] for x in visitor.get("/api/levels/buea").json["levels"] if x["id"] == "a"], ["First"])
+        self.assertEqual(ann.get("/api/levels/buea/a").json["name"], "Rude 24")
+        self.assertTrue(next(x for x in ann.get("/api/levels/buea").json["levels"] if x["id"] == "a")["changed"])
+        boss.put("/api/levels/buea/a/state", json={"state": "published"})
+        self.assertEqual(visitor.get("/api/levels/buea/a").json["name"], "Rude 24")
+        own = self.put(boss, "b", level("Mine"))
+        boss.put("/api/levels/buea/b/state", json={"state": "published"})
+        self.put(boss, "b", {**own, "name": "Mine 2"})
+        self.assertEqual(visitor.get("/api/levels/buea/b").json["name"], "Mine 2")
+
+    def test_models(self):
+        _, ann, bob, visitor = self.person("boss@gmail.com"), self.person("ann@gmail.com"), self.person("bob@gmail.com"), self.visitor()
+
+        def models(c, q=""):
+            return {a["id"]: a for a in c.get(f"/api/assets{q}").json["assets"]}
+        r = ann.post("/api/assets", data={"file": (io.BytesIO(glb()), "stall.glb")})
+        self.assertEqual(r.status_code, 201, r.text)
+        mine, site = r.json["id"], next(iter(models(visitor)))
+        self.assertTrue(models(ann)[mine]["editable"])
+        self.assertFalse(models(ann)[site]["editable"])
+        self.assertNotIn(mine, models(bob))
+        self.assertEqual(ann.delete(f"/api/assets/{site}").status_code, 403)
+        self.assertEqual(bob.put(f"/api/assets/{mine}", json={"name": "x"}).status_code, 403)
+        lv = level()
+        lv["entities"] = [{"id": "p", "type": "prop", "asset": mine, "position": [0, None, 0]}]
+        self.put(ann, "a", lv)
+        q = "?world=buea&level=a"
+        self.assertNotIn(mine, models(visitor, q))                         # a private level gives nothing away
+        ann.put("/api/levels/buea/a/state", json={"state": "link"})
+        self.assertFalse(models(visitor, q)[mine]["listed"])
+        self.assertEqual(ann.delete(f"/api/assets/{mine}").json["usedIn"], ["buea/a"])
+        self.assertEqual(ann.delete(f"/api/assets/{mine}?force=1").status_code, 200)
+        self.assertNotIn(mine, models(ann))
+        self.assertEqual(bob.get("/api/bin").json["assets"], [])
+        self.assertEqual(bob.post(f"/api/assets/{mine}/restore").status_code, 403)
+        self.assertEqual(ann.post(f"/api/assets/{mine}/restore").status_code, 200)
+        self.assertEqual(ann.post(f"/api/assets/{mine}/restore").status_code, 404)
+        self.assertIn(mine, models(ann))
+        ann.delete(f"/api/assets/{mine}?force=1")
+        file = self.data / "custom_assets" / "models" / f"{mine}.glb"
+        self.assertTrue(file.exists())
+        with self.store.db() as c:
+            c.execute("UPDATE assets SET deleted_at = '2020-01-01T00:00:00+00:00' WHERE id = ?", (mine,))
+        self.server.empty_bin()
+        self.assertFalse(file.exists())
+
+    def test_places_are_the_admins(self):
+        boss, ann = self.person("boss@gmail.com"), self.person("ann@gmail.com")
+        places = ann.get("/api/places/buea").json
+        self.assertEqual(ann.put("/api/places/buea", json=places).status_code, 403)
+        self.assertEqual(boss.put("/api/places/buea", json=places).status_code, 200)
+
+    def test_activity(self):
+        boss, ann = self.person("boss@gmail.com"), self.person("ann@gmail.com")
+        self.put(ann, "a", level("Hers"), headers={"X-Studio-Via": "claude"})
+        self.assertEqual(self.visitor().get("/api/activity").status_code, 401)
+        hers = ann.get("/api/activity").json["activity"]
+        self.assertEqual({a["who"] for a in hers}, {"ann"})
+        self.assertEqual((hers[0]["action"], hers[0]["via"], hers[0]["name"]), ("level.create", "claude", "Hers"))
+        self.assertEqual({a["who"] for a in boss.get("/api/activity").json["activity"]}, {"ann", "boss"})
+        with self.assertRaises(sqlite3.IntegrityError), self.store.db() as c:
+            c.execute("DELETE FROM activity")
+        with self.assertRaises(sqlite3.IntegrityError), self.store.db() as c:
+            c.execute("UPDATE activity SET action = 'x'")
+
+
+class Backup(Case):
+    def test_download(self):
+        self.assertEqual(self.person("ann@gmail.com").get("/api/admin/backup").status_code, 403)
+        self.assertEqual(self.visitor().get("/api/admin/backup").status_code, 403)
+        boss = self.person("boss@gmail.com")
+        self.put(boss, "b", level("Kept"))
+        z = zipfile.ZipFile(io.BytesIO(boss.get("/api/admin/backup").data))
+        names = z.namelist()
+        self.assertIn("levels/buea/b.json", names)
+        self.assertEqual(sum(n.endswith(".glb") for n in names), 16)
+        self.data = self.data / "restored"                                  # and it starts from the copy
+        z.extractall(self.data)
+        self.start()
+        with self.store.db() as c:
+            self.assertEqual(c.execute("SELECT count(*) FROM sessions").fetchone()[0], 0)
+        self.assertIn("b", self.ids(self.person("boss@gmail.com")))
+
+    def test_nightly(self):
+        got, answer = [], [500]
+
+        class Storage(http.server.BaseHTTPRequestHandler):
+            def do_PUT(self):
+                got.append((self.path, dict(self.headers), self.rfile.read(int(self.headers["content-length"]))))
+                self.send_response(answer[0])
+                self.end_headers()
+
+            def log_message(self, *a):
+                pass
+        srv = http.server.HTTPServer(("127.0.0.1", 0), Storage)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        self.addCleanup(srv.server_close)
+        self.addCleanup(srv.shutdown)
+        self.start(BACKUP_ENDPOINT=f"http://127.0.0.1:{srv.server_port}", BACKUP_BUCKET="b", BACKUP_KEY_ID="k", BACKUP_SECRET="s")
+        backup = sys.modules["backup"]
+        backup.NIGHT = 0
+        boss = self.person("boss@gmail.com")
+        backup.nightly(self.data, self.server._lock)
+        self.assertIn("500", boss.get("/api/admin/backup/status").json["last"]["error"])
+        answer[0] = 200
+        backup.nightly(self.data, self.server._lock)
+        backup.nightly(self.data, self.server._lock)                        # once a day is enough
+        self.assertEqual(len(got), 2)
+        self.assertRegex(got[1][0], r"^/b/buea-day-\d\d\.zip$")
+        self.assertIsNone(zipfile.ZipFile(io.BytesIO(got[1][2])).testzip())
+        self.assertIsNone(boss.get("/api/admin/backup/status").json["last"]["error"])
+
+
+if __name__ == "__main__":
+    unittest.main()

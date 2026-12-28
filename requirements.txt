@@ -1,3 +1,4 @@
 # Only what server.py needs. The data pipeline's heavy deps (GDAL, rasterio...) live in ../../requirements.txt.
 Flask==3.0.3
 gunicorn==23.0.0
+google-auth[requests]==2.63.7
