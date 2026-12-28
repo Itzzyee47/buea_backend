@@ -7,7 +7,7 @@ with undo. This file only passes tool calls to the tab and answers back, so it s
 
 Keys: the browser makes up a secret and polls with it. Claude gets "bwe_" + sha256(secret), which can send calls to that
 one tab and nothing else. In Claude Code people paste the key; the Claude apps get it through a sign-in page (oauth.py).
-It is not the studio password: saving happens in the tab, with the tab's own password.
+It is not a sign-in: saving happens in the tab, as the person signed in there.
 
 Everything lives in memory, in one process (see the Dockerfile: one worker). After a restart the tab polls again and the
 same key keeps working. The tools below are run by web page code: src/pages/agent.js in the frontend repository. Change
@@ -126,12 +126,12 @@ TOOLS = [
          ["x", "z"], read=True),
     tool("undo", "Undo", "Undo the last change to objects or stories in the editor, whoever made it."),
     tool("save_level", "Save the level",
-         "Save the open level to the site, where every player gets it. Works only if the user allowed it in the editor's "
-         "Connect Claude window and has entered the studio password.",
+         "Save the open level to the site. Players get it if the level is published. Works only if the user allowed it in the editor's "
+         "Connect Claude window and is signed in.",
          {"overwrite": {"type": "boolean", "description": "Save even though someone else saved a newer version. Ask the user first"}},
          destructive=True),
     tool("delete_level", "Delete a saved level",
-         "Delete a level from the site for good. This can't be undone. Only when the user asked for this level by name.",
+         "Delete a level from the site. It stays in the owner's bin for 30 days. Only when the user asked for this level by name.",
          {"level": _str("Level id"), "name": _str("The level's exact name, as confirmation")}, ["level", "name"],
          destructive=True),
 ]

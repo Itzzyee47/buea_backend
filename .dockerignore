@@ -5,3 +5,5 @@
 .env.*
 !.env.example
 README.md
+data/studio.db*
+tests/

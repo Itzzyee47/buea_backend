@@ -3,9 +3,11 @@
     python server.py                      # http://127.0.0.1:8000, API only (use `npm run dev` in web/ for the pages)
     python server.py --host 0.0.0.0       # reachable from phones on your LAN
     STUDIO_TOKEN=secret python server.py  # require `Authorization: Bearer secret` for every write
+    GOOGLE_CLIENT_ID=... python server.py # accounts instead of the shared password (accounts.py)
 
 If web/dist exists (npm run build), the built pages are served too, so `python server.py` alone runs the studio.
-JSON files on disk are the store (data/custom_assets, data/levels, data/places); writes are atomic and serialised.
+JSON files on disk hold the content (data/custom_assets, data/levels, data/places); writes are atomic and serialised.
+Owners, earlier versions and the activity record are in data/studio.db (store.py).
 This is a local authoring tool, not a game server: it never decides gameplay outcomes.
 """
 from __future__ import annotations
@@ -24,10 +26,13 @@ import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
-from flask import Flask, abort, jsonify, request, send_from_directory
+from flask import Flask, abort, g, jsonify, request, send_file, send_from_directory
 
+import accounts
 import agent
+import backup
 import oauth
+import store
 
 ROOT = Path(__file__).resolve().parent
 SEED = ROOT / "data"
@@ -80,13 +85,14 @@ def seed_data_dir() -> None:
 seed_data_dir()
 for d in (MODEL_DIR, LEVEL_ROOT, PLACE_ROOT):
     d.mkdir(parents=True, exist_ok=True)
+store.init(DATA / "studio.db")
 
 app = Flask(__name__, static_folder=None)
 app.config["MAX_CONTENT_LENGTH"] = MAX_UPLOAD_MB * 1024 * 1024
 _lock = threading.Lock()
-TOKEN = os.environ.get("STUDIO_TOKEN")
 OPEN_POSTS = ("/api/mcp", "/api/agent/next", "/api/agent/result", "/api/check/level",
-              "/api/oauth/register", "/api/oauth/approve", "/api/oauth/token")
+              "/api/oauth/register", "/api/oauth/approve", "/api/oauth/token",
+              "/api/auth/google", "/api/auth/signout")
 ALLOWED_ORIGINS = {o for o in os.environ.get("STUDIO_ORIGINS", "").split(",") if o}
 
 
@@ -98,6 +104,19 @@ class BadRequest(Exception):
 @app.errorhandler(BadRequest)
 def _bad_request(e):
     return jsonify({"error": str(e)}), 400
+
+
+class Refused(Exception):
+    """Not yours to change (403), or in the way of something else (409)."""
+
+    def __init__(self, message: str, status: int = 403):
+        super().__init__(message)
+        self.status = status
+
+
+@app.errorhandler(Refused)
+def _refused(e):
+    return jsonify({"error": str(e)}), e.status
 
 
 @app.errorhandler(413)
@@ -114,16 +133,18 @@ def _headers(resp):
         resp.headers["Access-Control-Allow-Methods"] = "GET, POST, PUT, DELETE, OPTIONS"
         resp.headers["Vary"] = "Origin"
     resp.headers["X-Content-Type-Options"] = "nosniff"
+    if request.path.startswith("/api/"):                      # answers differ from person to person
+        resp.headers.setdefault("Cache-Control", "private, no-store")
     return resp
 
 
 @app.before_request
 def _auth():
-    if request.path in OPEN_POSTS:      # these never write to the store
+    accounts.identify()
+    if request.path in OPEN_POSTS:      # these never write content
         return None
-    if request.method in ("POST", "PUT", "DELETE") and TOKEN:
-        if request.headers.get("Authorization") != f"Bearer {TOKEN}":
-            return jsonify({"error": "Missing or wrong studio token."}), 401
+    if request.method in ("POST", "PUT", "DELETE") and not accounts.signed_in():
+        return jsonify({"error": "Sign in to save." if accounts.CLIENT_ID else "Missing or wrong studio token."}), 401
     return None
 
 
@@ -170,6 +191,11 @@ def vec3(v, name: str, lo=-1e5, hi=1e5) -> list[float]:
     if not isinstance(v, (list, tuple)) or len(v) != 3:
         raise BadRequest(f"{name} must be [x, y, z]")
     return [num(c, f"{name}[{i}]", lo, hi) for i, c in enumerate(v)]
+
+
+def body_dict() -> dict:
+    body = request.get_json(silent=True)
+    return body if isinstance(body, dict) else {}
 
 
 def check_world(world: str) -> str:
@@ -276,13 +302,52 @@ def migrate_legacy_assets(data: dict) -> dict:
 
 @app.get("/api/health")
 def health():
-    return jsonify({"ok": True, "assets": len(load_assets()["assets"]), "auth": bool(TOKEN)})
+    return jsonify({"ok": True, "assets": len(load_assets()["assets"]), "auth": bool(accounts.TOKEN or accounts.CLIENT_ID)})
+
+
+def asset_owners(c) -> dict:
+    """Model id -> its owner's id. The admin's models, and those without a known author, are the site's (None)."""
+    return {r["id"]: r["owner_id"] for r in c.execute(
+        "SELECT assets.id, owner_id FROM assets JOIN users ON users.id = owner_id WHERE role != 'admin'")}
 
 
 @app.get("/api/assets")
 def list_assets():
+    """The site's models and your own. ?world=&level= adds what that level uses, whoever made it."""
     with _lock:
-        return jsonify(load_assets())
+        data = load_assets()
+    with store.db() as c:
+        owners = asset_owners(c)
+        world, level_id = request.args.get("world", ""), request.args.get("level", "")
+        needed = set()
+        if owners and WORLD_RE.match(world) and ID_RE.match(level_id):
+            needed = level_assets(readable_level(c, store.level_row(c, world, level_id)) or {})
+    out = []
+    for a in data["assets"]:
+        owner = owners.get(a["id"])
+        if owner is None or accounts.owns(owner) or a["id"] in needed:
+            out.append({**a, "editable": accounts.owns(owner), "listed": owner is None or accounts.owns(owner)})
+    return jsonify({**data, "assets": out})
+
+
+def add_asset(asset: dict, action: str) -> None:
+    with _lock:
+        data = load_assets()
+        data["assets"].append(asset)
+        write_json(ASSET_MANIFEST, data)
+        with store.db() as c:
+            who = accounts.who()
+            c.execute("INSERT INTO assets (id, owner_id) VALUES (?, ?)", (asset["id"], who["id"]))
+            store.log(c, who, action, f"asset/{asset['id']}", asset["name"])
+
+
+def own_asset(c, data: dict, asset_id: str) -> dict:
+    asset = next((a for a in data["assets"] if a["id"] == asset_id), None)
+    if not asset:
+        abort(404)
+    if not accounts.owns(asset_owners(c).get(asset_id)):
+        raise Refused("This model is not yours to change.")
+    return asset
 
 
 @app.get("/api/assets/file/<path:filename>")
@@ -322,10 +387,7 @@ def create_asset():
     asset = {"id": asset_id, "name": name, "category": category, "file": f"{asset_id}.glb",
              "bytes": (MODEL_DIR / f"{asset_id}.glb").stat().st_size, "originalBytes": original_bytes,
              "optimized": final is not raw, **stats, "createdAt": now()}
-    with _lock:
-        data = load_assets()
-        data["assets"].append(asset)
-        write_json(ASSET_MANIFEST, data)
+    add_asset(asset, "asset.upload")
     return jsonify(asset), 201
 
 
@@ -365,10 +427,7 @@ def create_character():
         raise BadRequest("character must be an object")
     asset = {"id": uuid.uuid4().hex[:8], "name": text(body.get("name"), "name", 60, required=True), "category": "character",
              "recipe": clean_recipe(body.get("recipe")), "createdAt": now()}
-    with _lock:
-        data = load_assets()
-        data["assets"].append(asset)
-        write_json(ASSET_MANIFEST, data)
+    add_asset(asset, "asset.character")
     return jsonify(asset), 201
 
 
@@ -377,9 +436,8 @@ def update_asset(asset_id: str):
     body = request.get_json(silent=True) or {}
     with _lock:
         data = load_assets()
-        asset = next((a for a in data["assets"] if a["id"] == asset_id), None)
-        if not asset:
-            abort(404)
+        with store.db() as c:
+            asset = own_asset(c, data, asset_id)
         if "name" in body:
             asset["name"] = text(body["name"], "name", 60, required=True)
         if "category" in body:
@@ -393,25 +451,50 @@ def update_asset(asset_id: str):
                 raise BadRequest("this model was uploaded: it has no recipe")
             asset["recipe"] = clean_recipe(body["recipe"])
         write_json(ASSET_MANIFEST, data)
+        with store.db() as c:
+            store.log(c, accounts.who(), "asset.update", f"asset/{asset_id}", asset["name"])
     return jsonify(asset)
 
 
 @app.delete("/api/assets/<asset_id>")
 def delete_asset(asset_id: str):
-    with _lock:
+    """Into the bin. The file stays until the bin is emptied."""
+    with _lock, store.db() as c:
         data = load_assets()
-        asset = next((a for a in data["assets"] if a["id"] == asset_id), None)
-        if not asset:
-            abort(404)
-        used = [f"{p.parent.name}/{p.stem}" for p in LEVEL_ROOT.glob("*/*.json")
-                if asset_id in level_assets(read_json(p, {}))]
-        if used and request.args.get("force") != "1":
-            return jsonify({"error": f"Asset is used in level(s): {', '.join(used)}", "usedIn": used}), 409
+        asset = own_asset(c, data, asset_id)
+        used, others = [], 0
+        for row in c.execute("SELECT * FROM levels WHERE deleted_at IS NULL ORDER BY world, id").fetchall():
+            if any(asset_id in level_assets(lv or {}) for lv in (current_level(row), public_level(c, row))):
+                if accounts.owns(row["owner_id"]):
+                    used.append(f"{row['world']}/{row['id']}")
+                else:
+                    others += 1
+        if (used or others) and request.args.get("force") != "1":
+            names = used + ([f"{others} by other people"] if others else [])
+            return jsonify({"error": f"Asset is used in level(s): {', '.join(names)}", "usedIn": names}), 409
         data["assets"].remove(asset)
         write_json(ASSET_MANIFEST, data)
-        if "file" in asset:
-            (MODEL_DIR / asset["file"]).unlink(missing_ok=True)
+        c.execute("""INSERT INTO assets (id, entry, deleted_at) VALUES (?, ?, ?)
+                     ON CONFLICT (id) DO UPDATE SET entry = excluded.entry, deleted_at = excluded.deleted_at""",
+                  (asset_id, json.dumps(asset), now()))
+        store.log(c, accounts.who(), "asset.delete", f"asset/{asset_id}", asset["name"])
     return jsonify({"ok": True})
+
+
+@app.post("/api/assets/<asset_id>/restore")
+def restore_asset(asset_id: str):
+    with _lock, store.db() as c:
+        row = c.execute("SELECT * FROM assets WHERE id = ? AND entry IS NOT NULL", (asset_id,)).fetchone()
+        if not row:
+            abort(404)
+        if not accounts.owns(row["owner_id"]):
+            raise Refused("This model is not yours to change.")
+        asset, data = json.loads(row["entry"]), load_assets()
+        data["assets"].append(asset)
+        write_json(ASSET_MANIFEST, data)
+        c.execute("UPDATE assets SET entry = NULL, deleted_at = NULL WHERE id = ?", (asset_id,))
+        store.log(c, accounts.who(), "asset.restore", f"asset/{asset_id}", asset["name"])
+    return jsonify(asset)
 
 
 # --------------------------------------------------------------------------- levels
@@ -878,15 +961,72 @@ def check_level():
     return jsonify(clean_level(body, check_id(str(body.get("id", ""))), check_world(str(body.get("world", "")))))
 
 
+def level_path(world: str, level_id: str) -> Path:
+    return LEVEL_ROOT / world / f"{level_id}.json"
+
+
+def current_level(row) -> dict | None:
+    """The level as its owner last saved it."""
+    return None if row["deleted_at"] else read_json(level_path(row["world"], row["id"]), None)
+
+
+def public_level(c, row) -> dict | None:
+    """The level as everyone else gets it: the approved version if it is published, the last one if shared by link."""
+    if row["deleted_at"] or row["state"] == "private":
+        return None
+    if row["state"] == "published":
+        v = store.version(c, "level", row["world"], row["id"], row["published_n"])
+        return json.loads(v["content"]) if v else None
+    return current_level(row)
+
+
+def readable_level(c, row) -> dict | None:
+    if row is None:
+        return None
+    return current_level(row) if accounts.owns(row["owner_id"]) else public_level(c, row)
+
+
+def own_level(c, world: str, level_id: str):
+    check_world(world)
+    check_id(level_id)
+    row = store.level_row(c, world, level_id)
+    if row is None or not (accounts.owns(row["owner_id"]) or public_level(c, row)):
+        abort(404)
+    if not accounts.owns(row["owner_id"]):
+        raise Refused("This level belongs to somebody else.")
+    return row
+
+
+def write_level(c, level: dict, action: str, detail: str = "") -> None:
+    """Every way a level changes ends here: the file, a version, and a line in the activity record."""
+    who, key = accounts.who(), (level["world"], level["id"])
+    n = store.add_version(c, who, "level", *key, level)
+    c.execute("UPDATE levels SET deleted_at = NULL WHERE world = ? AND id = ?", key)
+    if accounts.is_admin():             # the admin needs nobody's approval; a builder's change waits for it
+        c.execute("UPDATE levels SET published_n = ? WHERE world = ? AND id = ? AND state = 'published'", (n, *key))
+    store.log(c, who, action, "level/" + "/".join(key), level["name"], detail)
+    write_json(level_path(*key), level)
+
+
 @app.get("/api/levels/<world>")
 def list_levels(world: str):
+    """The published levels, and your own."""
     check_world(world)
     out = []
-    for p in sorted((LEVEL_ROOT / world).glob("*.json")):
-        lv = read_json(p, None)
-        if lv:
-            out.append({"id": lv["id"], "name": lv["name"], "entities": len(lv.get("entities", [])),
-                        "updatedAt": lv.get("updatedAt")})
+    with store.db() as c:
+        for row in c.execute("""SELECT levels.*, users.name AS owner FROM levels LEFT JOIN users ON users.id = owner_id
+                                WHERE world = ? AND deleted_at IS NULL ORDER BY levels.id""", (world,)).fetchall():
+            editable = accounts.owns(row["owner_id"])
+            lv = readable_level(c, row) if editable or row["state"] == "published" else None
+            if not lv:
+                continue
+            entry = {"id": lv["id"], "name": lv["name"], "entities": len(lv.get("entities", [])),
+                     "updatedAt": lv.get("updatedAt"), "state": row["state"], "editable": editable}
+            if editable:
+                last = store.latest(c, "level", world, row["id"])
+                entry.update(waiting=bool(row["waiting"]), mine=bool(g.user and row["owner_id"] == g.user["id"]), owner=row["owner"],
+                             changed=row["state"] == "published" and bool(last) and last["n"] != row["published_n"])
+            out.append(entry)
     return jsonify({"levels": out})
 
 
@@ -894,9 +1034,11 @@ def list_levels(world: str):
 def get_level(world: str, level_id: str):
     check_world(world)
     check_id(level_id)
-    lv = read_json(LEVEL_ROOT / world / f"{level_id}.json", None)
+    with store.db() as c:
+        row = store.level_row(c, world, level_id)
+        lv = readable_level(c, row)
     if lv is None:
-        if level_id == "main":  # every world has an (initially empty) main level
+        if level_id == "main" and (row is None or row["deleted_at"]):   # every world has an (initially empty) main level
             return jsonify(new_level("main", "Main", world))
         abort(404)
     return jsonify(lv)
@@ -906,22 +1048,167 @@ def get_level(world: str, level_id: str):
 def put_level(world: str, level_id: str):
     check_world(world)
     check_id(level_id)
-    level = clean_level(request.get_json(silent=True), level_id, world)
-    with _lock:
-        write_json(LEVEL_ROOT / world / f"{level_id}.json", level)
+    body = request.get_json(silent=True)
+    level = clean_level(body, level_id, world)
+    with _lock, store.db() as c:
+        row = store.level_row(c, world, level_id)
+        if row is None:
+            if level_id == "main" and not accounts.is_admin():
+                raise Refused("Only the admin can save the Main level.")
+            # with accounts, a new level is its maker's alone until they share it
+            state = "published" if g.password else "private"
+            c.execute("INSERT INTO levels (world, id, owner_id, state, created_at) VALUES (?, ?, ?, ?, ?)",
+                      (world, level_id, accounts.who()["id"], state, now()))
+        else:
+            if not accounts.owns(row["owner_id"]):
+                raise Refused("This level belongs to somebody else. Create your own with the + button.")
+            # a level that was opened before it was saved knows when it was last saved. One that doesn't is a new level
+            old = store.latest(c, "level", world, level_id)
+            if old and json.loads(old["content"]).get("updatedAt") and not body.get("updatedAt"):
+                raise Refused("There is already a level with this name. Choose another name." if not row["deleted_at"]
+                              else "A level with this name is in the bin. Choose another name, or restore it.", 409)
+        write_level(c, level, "level.save" if row else "level.create")
+    return jsonify(level)
+
+
+@app.put("/api/levels/<world>/<level_id>/state")
+def put_level_state(world: str, level_id: str):
+    """{"state": "private" | "link" | "published"}. From a builder, "published" asks the admin to approve it."""
+    state = body_dict().get("state")
+    if state not in store.STATES:
+        raise BadRequest(f"state must be one of {store.STATES}")
+    with _lock, store.db() as c:
+        row = own_level(c, world, level_id)
+        level = current_level(row)
+        if not level:
+            abort(404)
+        asks = state == "published" and not accounts.is_admin()
+        if asks:
+            c.execute("UPDATE levels SET waiting = 1 WHERE world = ? AND id = ?", (world, level_id))
+        else:
+            n = store.latest(c, "level", world, level_id)["n"] if state == "published" else None
+            c.execute("UPDATE levels SET state = ?, published_n = ?, waiting = 0 WHERE world = ? AND id = ?", (state, n, world, level_id))
+        store.log(c, accounts.who(), "level.ask" if asks else "level.state", f"level/{world}/{level_id}", level["name"], "" if asks else state)
+        row = store.level_row(c, world, level_id)
+    return jsonify({"state": row["state"], "waiting": bool(row["waiting"])})
+
+
+@app.get("/api/levels/<world>/<level_id>/versions")
+def list_versions(world: str, level_id: str):
+    with store.db() as c:
+        row = own_level(c, world, level_id)
+        rows = c.execute("""SELECT versions.*, users.name AS person FROM versions LEFT JOIN users ON users.id = user_id
+                            WHERE kind = 'level' AND world = ? AND item = ? ORDER BY n DESC""", (world, level_id)).fetchall()
+    out = []
+    for v in rows:
+        lv = json.loads(v["content"])
+        out.append({"n": v["n"], "at": v["at"], "who": v["person"] or ("Before history was kept" if v["via"] == "start" else "Studio password"),
+                    "via": v["via"], "name": lv["name"], "entities": len(lv.get("entities", [])), "stories": len(lv.get("stories") or []),
+                    "public": row["state"] == "published" and v["n"] == row["published_n"]})
+    return jsonify({"versions": out})
+
+
+@app.post("/api/levels/<world>/<level_id>/restore")
+def restore_level(world: str, level_id: str):
+    """{"version": n} brings back that version; without it, a deleted level as it was."""
+    n = body_dict().get("version")
+    if n is not None and (not isinstance(n, int) or isinstance(n, bool)):
+        raise BadRequest("version must be a whole number")
+    with _lock, store.db() as c:
+        own_level(c, world, level_id)
+        v = store.version(c, "level", world, level_id, n) if n is not None else store.latest(c, "level", world, level_id)
+        if not v:
+            abort(404)
+        level = {**json.loads(v["content"]), "updatedAt": now()}
+        write_level(c, level, "level.restore", f"as of {v['at']}")
     return jsonify(level)
 
 
 @app.delete("/api/levels/<world>/<level_id>")
 def delete_level(world: str, level_id: str):
-    check_world(world)
-    check_id(level_id)
-    path = LEVEL_ROOT / world / f"{level_id}.json"
-    if not path.exists():
-        abort(404)
-    with _lock:
-        path.unlink()
+    """Into the bin. Its versions stay until the bin is emptied."""
+    with _lock, store.db() as c:
+        level = current_level(own_level(c, world, level_id))
+        if not level:
+            abort(404)
+        c.execute("UPDATE levels SET deleted_at = ?, waiting = 0 WHERE world = ? AND id = ?", (now(), world, level_id))
+        store.log(c, accounts.who(), "level.delete", f"level/{world}/{level_id}", level["name"])
+        level_path(world, level_id).unlink()
     return jsonify({"ok": True})
+
+
+# --------------------------------------------------------------------------- the bin, and copies of everything
+@app.get("/api/bin")
+def list_bin():
+    if not accounts.signed_in():
+        return jsonify({"error": "Sign in first."}), 401
+    levels, assets = [], []
+    with store.db() as c:
+        for row in c.execute("SELECT * FROM levels WHERE deleted_at IS NOT NULL ORDER BY deleted_at DESC").fetchall():
+            v = accounts.owns(row["owner_id"]) and store.latest(c, "level", row["world"], row["id"])
+            if v:
+                levels.append({"world": row["world"], "id": row["id"], "name": json.loads(v["content"])["name"], "deletedAt": row["deleted_at"]})
+        for row in c.execute("SELECT * FROM assets WHERE entry IS NOT NULL ORDER BY deleted_at DESC").fetchall():
+            if accounts.owns(row["owner_id"]):
+                assets.append({"id": row["id"], "name": json.loads(row["entry"])["name"], "deletedAt": row["deleted_at"]})
+    return jsonify({"levels": levels, "assets": assets, "days": store.BIN_DAYS})
+
+
+def empty_bin() -> None:
+    old = store.ago(days=store.BIN_DAYS)
+    with _lock, store.db() as c:
+        # the level's own line stays, so that a starter level deleted here is not copied back at the next start
+        c.execute("""DELETE FROM versions WHERE kind = 'level' AND EXISTS (SELECT 1 FROM levels
+                     WHERE levels.world = versions.world AND levels.id = versions.item AND deleted_at < ?)""", (old,))
+        for row in c.execute("SELECT * FROM assets WHERE entry IS NOT NULL AND deleted_at < ?", (old,)).fetchall():
+            file = json.loads(row["entry"]).get("file")
+            if file:
+                (MODEL_DIR / file).unlink(missing_ok=True)
+            c.execute("DELETE FROM assets WHERE id = ?", (row["id"],))
+
+
+@app.get("/api/admin/backup")
+def get_backup():
+    if not accounts.is_admin():
+        raise Refused("Only the admin can do this.")
+    td = tempfile.TemporaryDirectory()
+    out = Path(td.name) / "backup.zip"
+    backup.make_zip(DATA, _lock, out)
+    resp = send_file(out, mimetype="application/zip", as_attachment=True, download_name=f"buea-{now()[:10]}.zip")
+    resp.call_on_close(td.cleanup)
+    with store.db() as c:
+        store.log(c, accounts.who(), "backup.download")
+    return resp
+
+
+@app.get("/api/admin/backup/status")
+def backup_status():
+    if not accounts.is_admin():
+        raise Refused("Only the admin can do this.")
+    with store.db() as c:
+        return jsonify({"configured": backup.CONFIGURED, "last": store.get_meta(c, "backup")})
+
+
+def adopt_files() -> None:
+    """At every start: levels that are only files get an owner line and a first version, and deleted ones stay deleted."""
+    start = {"id": None, "via": "start"}
+    load_assets()                                               # may still move old placements into a level
+    with _lock, store.db() as c:
+        for p in sorted(LEVEL_ROOT.glob("*/*.json")):
+            world, level_id, lv = p.parent.name, p.stem, read_json(p, None)
+            if not isinstance(lv, dict) or not lv.get("id") or not lv.get("name"):
+                continue
+            row = store.level_row(c, world, level_id)
+            if row and row["deleted_at"]:
+                p.unlink()
+            elif not row:
+                n = store.add_version(c, start, "level", world, level_id, lv)
+                owner = c.execute("SELECT id FROM users WHERE role = 'admin'").fetchone()
+                c.execute("INSERT INTO levels (world, id, owner_id, state, published_n, created_at) VALUES (?, ?, ?, 'published', ?, ?)",
+                          (world, level_id, owner and owner["id"], n, now()))
+        for p in sorted(PLACE_ROOT.glob("*.json")):
+            if not store.latest(c, "places", p.stem, "all"):
+                store.add_version(c, start, "places", p.stem, "all", read_json(p, {}))
 
 
 # --------------------------------------------------------------------------- places (3D labels)
@@ -950,7 +1237,7 @@ def clean_place(p: dict) -> dict:
     kind = p.get("kind", "custom")
     if kind not in PLACE_KINDS:
         raise BadRequest(f"place kind must be one of {PLACE_KINDS}")
-    return {"id": check_id(str(p.get("id", ""))), "name": text(p.get("name"), "name", 60, required=True), "kind": kind,
+    return {"id": check_id(str(p.get("id", ""))), "name": text(p.get("name"), "name", 120, required=True), "kind": kind,
             "category": text(p.get("category"), "category", 60), "x": num(p.get("x"), "x"), "z": num(p.get("z"), "z"),
             "height": num(p.get("height", 8), "height", 0, 500), "visible": bool(p.get("visible", True)),
             "source": "osm" if p.get("source") == "osm" else "custom"}
@@ -972,6 +1259,8 @@ def get_places(world: str):
 @app.put("/api/places/<world>")
 def put_places(world: str):
     check_world(world)
+    if not accounts.is_admin():
+        raise Refused("Place names are shared by every level, so only the admin can change them.")
     body = request.get_json(silent=True) or {}
     places = body.get("places", [])
     if not isinstance(places, list) or len(places) > MAX_PLACES:
@@ -981,13 +1270,21 @@ def put_places(world: str):
         raise BadRequest("place ids must be unique")
     data = {"version": 1, "world": world, "showStreets": bool(body.get("showStreets", True)), "places": cleaned,
             "updatedAt": now()}
-    with _lock:
+    with _lock, store.db() as c:
+        store.add_version(c, accounts.who(), "places", world, "all", data)
+        store.log(c, accounts.who(), "places.save", f"places/{world}", "Place names", f"{len(cleaned)} places")
         write_json(PLACE_ROOT / f"{world}.json", data)
     return jsonify(data)
 
 
+accounts.register(app)                                          # /api/auth and /api/activity
 agent.register(app, ALLOWED_ORIGINS, oauth.challenge_header)    # /api/mcp and /api/agent: Claude and the level editor
 oauth.register(app)                                             # /api/oauth: signing in from the Claude apps
+
+
+adopt_files()
+empty_bin()
+backup.start(DATA, _lock, empty_bin)
 
 
 # --------------------------------------------------------------------------- static (production build)
@@ -1014,6 +1311,6 @@ if __name__ == "__main__":
     a = ap.parse_args()
     if a.debug and a.host not in ("127.0.0.1", "localhost"):
         raise SystemExit("Refusing --debug on a public interface: the Werkzeug debugger allows code execution.")
-    if a.host not in ("127.0.0.1", "localhost") and not TOKEN:
+    if a.host not in ("127.0.0.1", "localhost") and not (accounts.TOKEN or accounts.CLIENT_ID):
         print("WARNING: listening on the network without STUDIO_TOKEN; anyone on it can edit levels and upload files.")
     app.run(host=a.host, port=a.port, debug=a.debug, threaded=True)
