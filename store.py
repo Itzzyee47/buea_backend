@@ -45,6 +45,11 @@ CREATE TRIGGER IF NOT EXISTS activity_no_delete BEFORE DELETE ON activity BEGIN 
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 """
 
+# Columns added since the first version of the database.
+# max_levels, max_mb: this person's own limits (NULL: the site's). note: why the admin sent the level back.
+ADDED = (("users", "max_levels", "INTEGER"), ("users", "max_mb", "INTEGER"), ("levels", "note", "TEXT"))
+DELETED = "deleted:"            # how the google_sub of a deleted account begins
+
 _path: Path | None = None
 
 
@@ -62,6 +67,9 @@ def init(path: Path) -> None:
     with db() as c:
         c.execute("PRAGMA journal_mode = WAL")
         c.executescript(SCHEMA)
+        for table, column, kind in ADDED:
+            if column not in {r["name"] for r in c.execute(f"PRAGMA table_info({table})")}:
+                c.execute(f"ALTER TABLE {table} ADD COLUMN {column} {kind}")
 
 
 @contextmanager
@@ -110,7 +118,7 @@ def level_row(c, world: str, level_id: str):
     return c.execute("SELECT * FROM levels WHERE world = ? AND id = ?", (world, level_id)).fetchone()
 
 
-# --------------------------------------------------------------------------- notes to self (the last backup)
+# --------------------------------------------------------------------------- settings, and the last backup
 def get_meta(c, key: str):
     r = c.execute("SELECT value FROM meta WHERE key = ?", (key,)).fetchone()
     return json.loads(r["value"]) if r else None

@@ -1,0 +1,127 @@
+"""What only the admin can do: look after people's accounts, and the site's settings. server.py refuses everybody else
+for every address under /api/admin/."""
+from __future__ import annotations
+
+import shutil
+
+from flask import g, jsonify, request
+
+import accounts
+import store
+
+
+def _limit(v, key: str):
+    """A limit as sent: a whole number, or None for "the same as everybody"."""
+    if v is not None and (not isinstance(v, int) or isinstance(v, bool) or not 0 <= v <= accounts.MOST[key]):
+        raise ValueError(f"The limit must be a whole number from 0 to {accounts.MOST[key]}.")
+    return v
+
+
+def register(app, lock, data_dir, load_assets, stored_bytes, empty_account) -> None:
+    def refuse(message, status=400):
+        return jsonify({"error": message}), status
+
+    def sent() -> dict:
+        body = request.get_json(silent=True)
+        return body if isinstance(body, dict) else {}
+
+    def builder(c, user_id):
+        """The account, or why it can't be changed here."""
+        u = c.execute("SELECT * FROM users WHERE id = ? AND google_sub NOT LIKE ?", (user_id, f"{store.DELETED}%")).fetchone()
+        if not u:
+            return None, refuse("There is no such account.", 404)
+        if u["role"] == "admin":
+            return None, refuse("The admin account can't be changed here.", 403)
+        return u, None
+
+    @app.get("/api/admin/users")
+    def admin_users():
+        with lock, store.db() as c:
+            data, out = load_assets(), []
+            for u in c.execute("""SELECT users.*, (SELECT max(at) FROM activity WHERE user_id = users.id) AS seen,
+                    (SELECT count(*) FROM levels WHERE owner_id = users.id AND deleted_at IS NULL) AS levels,
+                    (SELECT count(*) FROM levels WHERE owner_id = users.id AND deleted_at IS NULL AND state = 'published') AS published
+                    FROM users WHERE google_sub NOT LIKE ? ORDER BY role = 'admin' DESC, id DESC""", (f"{store.DELETED}%",)).fetchall():
+                count, live, _ = stored_bytes(c, data, u["id"])
+                out.append({"id": u["id"], "name": u["name"], "email": u["email"], "role": u["role"], "status": u["status"],
+                            "createdAt": u["created_at"], "seenAt": u["seen"], "levels": u["levels"], "published": u["published"],
+                            "models": count, "bytes": live, "maxLevels": u["max_levels"], "maxMb": u["max_mb"]})
+        return jsonify({"users": out})
+
+    @app.put("/api/admin/users/<int:user_id>")
+    def admin_user(user_id: int):
+        """{"status": "active" | "suspended"} and/or {"maxLevels", "maxMb"}: a number, or null for the site's own limit."""
+        body = sent()
+        with lock, store.db() as c:
+            u, no = builder(c, user_id)
+            if no:
+                return no
+            item = f"user/{user_id}"
+            if "maxLevels" in body or "maxMb" in body:
+                try:
+                    new = (_limit(body.get("maxLevels", u["max_levels"]), "levels"), _limit(body.get("maxMb", u["max_mb"]), "mb"))
+                except ValueError as e:
+                    return refuse(str(e))
+                c.execute("UPDATE users SET max_levels = ?, max_mb = ? WHERE id = ?", (*new, user_id))
+                store.log(c, accounts.who(), "user.limits", item, detail=", ".join(
+                    f"{'usual' if n is None else n} {what}" for n, what in zip(new, ("levels", "MB"))))
+            if "status" in body:
+                if body["status"] not in ("active", "suspended"):
+                    return refuse("status must be active or suspended.")
+                c.execute("UPDATE users SET status = ? WHERE id = ?", (body["status"], user_id))
+                c.execute("DELETE FROM sessions WHERE user_id = ?", (user_id,))
+                store.log(c, accounts.who(), "user.suspend" if body["status"] == "suspended" else "user.allow", item)
+        return jsonify({"ok": True})
+
+    @app.delete("/api/admin/users/<int:user_id>")
+    def admin_delete_user(user_id: int):
+        """Forgets the person. ?content=keep gives their levels and models to the admin; otherwise they go to the bin."""
+        with lock, store.db() as c:
+            u, no = builder(c, user_id)
+            if no:
+                return no
+            keep = request.args.get("content") == "keep"
+            if not keep:
+                empty_account(c, user_id)
+            boss = g.user["id"] if g.user else None
+            for table in ("levels", "assets"):
+                c.execute(f"UPDATE {table} SET owner_id = ? WHERE owner_id = ?", (boss, user_id))
+            c.execute("DELETE FROM sessions WHERE user_id = ?", (user_id,))
+            # the line stays, without anything that says who it was, because the activity record points to it
+            c.execute("UPDATE users SET google_sub = ?, email = '', name = 'Deleted account', status = 'suspended' WHERE id = ?",
+                      (f"{store.DELETED}{user_id}", user_id))
+            store.log(c, accounts.who(), "user.delete", f"user/{user_id}", detail="content kept" if keep else "content deleted")
+        return jsonify({"ok": True})
+
+    @app.get("/api/admin/settings")
+    def admin_settings():
+        disk = shutil.disk_usage(data_dir)
+        with store.db() as c:
+            return jsonify({**accounts.settings(c), "most": accounts.MOST, "disk": {"used": disk.used, "total": disk.used + disk.free}})
+
+    @app.put("/api/admin/settings")
+    def admin_save_settings():
+        """Any of {"signup": bool, "approval": bool, "levels": number, "mb": number}."""
+        body, new = sent(), {}
+        for k in ("signup", "approval"):
+            if k in body:
+                if not isinstance(body[k], bool):
+                    return refuse(f"{k} must be true or false.")
+                new[k] = body[k]
+        for k in accounts.MOST:
+            if k in body:
+                try:
+                    if body[k] is None:
+                        raise ValueError("The limit must be a number.")
+                    new[k] = _limit(body[k], k)
+                except ValueError as e:
+                    return refuse(str(e))
+        with lock, store.db() as c:
+            old = accounts.settings(c)
+            new = {k: v for k, v in new.items() if old[k] != v}
+            if new:
+                store.set_meta(c, "settings", {**old, **new})
+                words = {"signup": ("sign-up closed", "sign-up open"), "approval": ("no approval needed", "approval needed")}
+                store.log(c, accounts.who(), "settings.save", "settings", "Settings", ", ".join(
+                    words[k][v] if k in words else f"{v} {'levels' if k == 'levels' else 'MB'} per person" for k, v in new.items()))
+            return jsonify(accounts.settings(c))
