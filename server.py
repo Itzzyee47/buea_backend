@@ -244,7 +244,7 @@ def migrate_legacy_assets(data: dict) -> dict:
         return data
     level_path = LEVEL_ROOT / "buea" / "main.json"
     level = read_json(level_path, None) or new_level("main", "Main", "buea")
-    by_file = {a["file"]: a for a in data.get("assets", [])}
+    by_file = {a["file"]: a for a in data.get("assets", []) if "file" in a}
     for p in legacy:
         asset = by_file.get(p.get("file"))
         if not asset:
@@ -329,6 +329,49 @@ def create_asset():
     return jsonify(asset), 201
 
 
+RECIPE_KEY_RE = re.compile(r"^[a-z][a-zA-Z0-9]{0,23}$")
+RECIPE_TEXT_RE = re.compile(r"^(#[0-9a-fA-F]{6}|[a-z0-9_-]{1,32})$")          # a colour, or the name of a part
+
+
+def clean_recipe(r) -> dict:
+    """A character made in the asset library: body, hair and clothes. The parts themselves belong to the pages
+    (web/src/engine/recipe.js), which also ignore names they don't know; here it only has to be small and harmless."""
+    def clean(o, name: str, deep: bool) -> dict:
+        if not isinstance(o, dict) or not 1 <= len(o) <= 40:
+            raise BadRequest(f"{name} must be a small object")
+        out = {}
+        for k, v in o.items():
+            if not RECIPE_KEY_RE.match(k):
+                raise BadRequest(f"{name}: bad key {k[:40]!r}")
+            if v is None or isinstance(v, bool):
+                out[k] = v
+            elif isinstance(v, (int, float)):
+                out[k] = num(v, f"{name}.{k}", -10, 10)
+            elif isinstance(v, str) and RECIPE_TEXT_RE.match(v):
+                out[k] = v
+            elif isinstance(v, dict) and deep:
+                out[k] = clean(v, f"{name}.{k}", False)
+            else:
+                raise BadRequest(f"{name}.{k} must be a number, a colour or the name of a part")
+        return out
+    return clean(r, "recipe", True)
+
+
+@app.post("/api/characters")
+def create_character():
+    """An asset without a file: the pages build the model from its recipe."""
+    body = request.get_json(silent=True)
+    if not isinstance(body, dict):
+        raise BadRequest("character must be an object")
+    asset = {"id": uuid.uuid4().hex[:8], "name": text(body.get("name"), "name", 60, required=True), "category": "character",
+             "recipe": clean_recipe(body.get("recipe")), "createdAt": now()}
+    with _lock:
+        data = load_assets()
+        data["assets"].append(asset)
+        write_json(ASSET_MANIFEST, data)
+    return jsonify(asset), 201
+
+
 @app.put("/api/assets/<asset_id>")
 def update_asset(asset_id: str):
     body = request.get_json(silent=True) or {}
@@ -342,7 +385,13 @@ def update_asset(asset_id: str):
         if "category" in body:
             if body["category"] not in ASSET_CATEGORIES:
                 raise BadRequest("bad category")
+            if "recipe" in asset and body["category"] != "character":
+                raise BadRequest("a character made here stays in the character category")
             asset["category"] = body["category"]
+        if "recipe" in body:
+            if "recipe" not in asset:
+                raise BadRequest("this model was uploaded: it has no recipe")
+            asset["recipe"] = clean_recipe(body["recipe"])
         write_json(ASSET_MANIFEST, data)
     return jsonify(asset)
 
@@ -360,7 +409,8 @@ def delete_asset(asset_id: str):
             return jsonify({"error": f"Asset is used in level(s): {', '.join(used)}", "usedIn": used}), 409
         data["assets"].remove(asset)
         write_json(ASSET_MANIFEST, data)
-        (MODEL_DIR / asset["file"]).unlink(missing_ok=True)
+        if "file" in asset:
+            (MODEL_DIR / asset["file"]).unlink(missing_ok=True)
     return jsonify({"ok": True})
 
 
@@ -776,7 +826,9 @@ def level_assets(lv: dict) -> set:
     used = {e.get("asset") for e in lv.get("entities", [])}
     for v in (lv.get("overrides") or {}).get("assets", {}).values():
         used |= {v.get("asset")} | {x.get("asset") for x in v.get("variants", [])}
-    return used
+    # people in a story who look like a character made in the library: look "own_<asset id>"
+    looks = {c.get("look") for s in lv.get("stories") or [] for c in s.get("cast") or []}
+    return used | {x[4:] for x in looks if isinstance(x, str) and x.startswith("own_")}
 
 
 def clean_level(body: dict, level_id: str, world: str) -> dict:
