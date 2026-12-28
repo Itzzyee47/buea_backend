@@ -16,7 +16,7 @@ import zipfile
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-MODULES = ("accounts", "agent", "backup", "oauth", "server", "store")
+MODULES = ("accounts", "admin", "agent", "backup", "oauth", "server", "store")
 SETTINGS = ("GOOGLE_CLIENT_ID", "STUDIO_ADMIN_EMAIL", "STUDIO_SIGNUP", "STUDIO_TOKEN", "BACKUP_ENDPOINT", "BACKUP_BUCKET",
             "BACKUP_KEY_ID", "BACKUP_SECRET")
 ACCOUNTS = {"GOOGLE_CLIENT_ID": "client", "STUDIO_ADMIN_EMAIL": "Boss@gmail.com", "STUDIO_SIGNUP": "open", "STUDIO_TOKEN": "secret"}
@@ -269,10 +269,147 @@ class Accounts(Case):
             c.execute("UPDATE activity SET action = 'x'")
 
 
+class Admin(Case):
+    def setUp(self):
+        super().setUp()
+        self.boss, self.ann = self.person("boss@gmail.com"), self.person("ann@gmail.com")
+
+    def users(self):
+        return {u["name"]: u for u in self.boss.get("/api/admin/users").json["users"]}
+
+    def settings_to(self, **kw):
+        r = self.boss.put("/api/admin/settings", json=kw)
+        self.assertEqual(r.status_code, 200, r.text)
+
+    def ask(self, c, state="published", **kw):
+        return c.put("/api/levels/buea/a/state", json={"state": state, **kw}).json
+
+    def test_only_the_admin(self):
+        for method, path in (("get", "users"), ("put", "users/1"), ("delete", "users/1"), ("get", "settings"), ("put", "settings")):
+            self.assertEqual(getattr(self.ann, method)(f"/api/admin/{path}", json={}).status_code, 403)
+            self.assertEqual(getattr(self.visitor(), method)(f"/api/admin/{path}", json={}).status_code, 401)
+        boss = self.users()["boss"]["id"]
+        self.assertEqual(self.boss.put(f"/api/admin/users/{boss}", json={"status": "suspended"}).status_code, 403)
+        self.assertEqual(self.boss.delete(f"/api/admin/users/{boss}").status_code, 403)
+        self.assertEqual(self.boss.delete("/api/admin/users/99").status_code, 404)
+
+    def test_suspend(self):
+        url = f"/api/admin/users/{self.users()['ann']['id']}"
+        self.assertEqual(self.boss.put(url, json={"status": "gone"}).status_code, 400)
+        self.boss.put(url, json={"status": "suspended"})
+        self.put(self.ann, "a", level(), 401)
+        self.person("ann@gmail.com", status=403)
+        self.boss.put(url, json={"status": "active"})
+        self.put(self.person("ann@gmail.com"), "a", level())
+
+    def test_level_limit(self):
+        self.settings_to(levels=1)
+        lv = self.put(self.ann, "a", level())
+        self.put(self.ann, "b", level(), 403)
+        self.put(self.ann, "a", lv)
+        self.ann.delete("/api/levels/buea/a")
+        self.put(self.ann, "b", level())
+        self.assertEqual(self.ann.post("/api/levels/buea/a/restore").status_code, 403)
+        self.put(self.ann, "a", lv, 403)
+        url = f"/api/admin/users/{self.users()['ann']['id']}"
+        self.assertEqual(self.boss.put(url, json={"maxLevels": -1}).status_code, 400)
+        self.boss.put(url, json={"maxLevels": 2})
+        self.assertEqual(self.ann.post("/api/levels/buea/a/restore").status_code, 200)
+        self.assertEqual((self.users()["ann"]["maxLevels"], self.users()["ann"]["levels"]), (2, 2))
+        for i in range(3):
+            self.put(self.boss, f"x{i}", level())
+        self.put(self.ann, "b", {**level(entities=4000), "updatedAt": "x", "description": "x"})
+        big = level(entities=4000, updatedAt="x")
+        for e in big["entities"]:
+            e["props"] = {"text": "x" * 190}
+        self.put(self.ann, "b", big, 400)
+
+    def test_model_limit(self):
+        def upload(status):
+            r = self.ann.post("/api/assets", data={"file": (io.BytesIO(glb()), "m.glb"), "optimize": "0"})
+            self.assertEqual(r.status_code, status, r.text)
+            return r.json.get("id")
+        files = lambda: len(list((self.data / "custom_assets" / "models").glob("*.glb")))
+        one = upload(201)
+        self.assertEqual((self.users()["ann"]["models"], self.users()["ann"]["bytes"]), (1, len(glb())))
+        before = files()
+        self.settings_to(mb=0)
+        upload(403)
+        self.assertEqual(files(), before)                                  # nothing is left behind
+        self.ann.delete(f"/api/assets/{one}")
+        self.assertEqual(self.ann.post(f"/api/assets/{one}/restore").status_code, 403)
+
+    def test_approval(self):
+        self.put(self.ann, "a", level("First"))
+        self.ask(self.ann)
+        seen = next(x for x in self.boss.get("/api/levels/buea").json["levels"] if x["id"] == "a")
+        self.assertEqual(self.ann.post("/api/levels/buea/a/decline", json={"note": "x"}).status_code, 403)
+        self.boss.post("/api/levels/buea/a/decline", json={"note": "Add a spawn"})
+        mine = next(x for x in self.ann.get("/api/levels/buea").json["levels"] if x["id"] == "a")
+        self.assertEqual((mine["waiting"], mine["note"]), (False, "Add a spawn"))
+        self.ask(self.ann)
+        self.put(self.ann, "a", level("Swapped", updatedAt="x"))           # saved while the admin was looking
+        self.ask(self.boss, version=seen["version"])
+        self.assertEqual(self.visitor().get("/api/levels/buea/a").json["name"], "First")
+        self.assertEqual(self.boss.put("/api/levels/buea/a/state", json={"state": "published", "version": 9999}).status_code, 409)
+        self.settings_to(approval=False)
+        self.put(self.ann, "a", level("Third", updatedAt="x"))
+        self.assertEqual(self.visitor().get("/api/levels/buea/a").json["name"], "Third")
+
+    def test_settings(self):
+        for bad in ({"signup": "yes"}, {"levels": None}, {"levels": 1.5}, {"mb": 10 ** 9}, {"levels": True}):
+            self.assertEqual(self.boss.put("/api/admin/settings", json=bad).status_code, 400, bad)
+        self.settings_to(signup=False)
+        self.start()                                                       # kept, whatever STUDIO_SIGNUP says
+        self.person("new@gmail.com", status=403)
+        self.assertFalse(self.visitor().get("/api/auth/me").json["signup"])
+        self.person("ann@gmail.com")
+
+    def test_delete_account(self):
+        for keep in (False, True):
+            ann = self.person("ann@gmail.com")
+            self.put(ann, f"a{int(keep)}", level("Hers"))
+            r = ann.post("/api/characters", json={"name": "Her character", "recipe": {"sex": "woman"}})
+            self.boss.put(f"/api/levels/buea/a{int(keep)}/state", json={"state": "published"})
+            self.boss.delete(f"/api/admin/users/{self.users()['ann']['id']}" + ("?content=keep" if keep else ""))
+            self.put(ann, "z", level(), 401)
+            self.assertNotIn("ann", self.users())
+            self.assertEqual(f"a{int(keep)}" in self.ids(self.visitor()), keep)
+            self.assertEqual(r.json["id"] in {a["id"] for a in self.boss.get("/api/assets").json["assets"]}, keep)
+            with self.store.db() as c:
+                self.assertNotIn("ann@", "".join(c.iterdump()))
+        self.assertEqual(self.boss.post("/api/levels/buea/a0/restore").status_code, 200)       # still in the bin, now the admin's
+        lines = self.boss.get("/api/activity?kind=user").json["activity"]
+        self.assertEqual({(a["action"], a["name"]) for a in lines}, {("user.delete", "Deleted account")})
+
+    def test_activity_filters(self):
+        self.put(self.ann, "a", level("Market"))
+        self.put(self.boss, "b", level("Harbour"))
+        ann = self.users()["ann"]["id"]
+        get = lambda q: [a["name"] for a in self.boss.get(f"/api/activity?{q}").json["activity"]]
+        self.assertEqual(get("kind=level"), ["Harbour", "Market"])
+        self.assertEqual(get("q=mark"), ["Market"])
+        self.assertEqual(get(f"kind=level&user={ann}"), ["Market"])
+        self.assertEqual({a["who"] for a in self.ann.get("/api/activity?user=1").json["activity"]}, {"ann"})
+
+
+class Upgrade(Case):
+    def test_first_database(self):
+        """A database from before limits and notes gets the new columns, and keeps what it has."""
+        self.put(self.person("boss@gmail.com"), "b", level("Kept"))
+        with self.store.db() as c:
+            for table, column, _ in self.store.ADDED:
+                c.execute(f"ALTER TABLE {table} DROP COLUMN {column}")
+        self.start()
+        boss = self.person("boss@gmail.com")
+        self.assertIn("b", self.ids(boss))
+        self.assertIsNone(boss.get("/api/admin/users").json["users"][0]["maxLevels"])
+
+
 class Backup(Case):
     def test_download(self):
         self.assertEqual(self.person("ann@gmail.com").get("/api/admin/backup").status_code, 403)
-        self.assertEqual(self.visitor().get("/api/admin/backup").status_code, 403)
+        self.assertEqual(self.visitor().get("/api/admin/backup").status_code, 401)
         boss = self.person("boss@gmail.com")
         self.put(boss, "b", level("Kept"))
         z = zipfile.ZipFile(io.BytesIO(boss.get("/api/admin/backup").data))

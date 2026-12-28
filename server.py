@@ -29,6 +29,7 @@ from pathlib import Path
 from flask import Flask, abort, g, jsonify, request, send_file, send_from_directory
 
 import accounts
+import admin
 import agent
 import backup
 import oauth
@@ -48,6 +49,8 @@ DIST = ROOT / "web" / "dist"
 OPTIMIZER = ROOT / "web" / "tools" / "optimize.mjs"
 
 MAX_UPLOAD_MB = 25
+MAX_BUILDER_LEVEL = 1024 * 1024       # bytes; 20 versions of each level are kept
+MAX_BUILDER_ASSETS = 200
 MAX_ENTITIES = 5000
 MAX_PLACES = 5000
 MAX_REMOVED_BUILDINGS = 5000
@@ -143,6 +146,8 @@ def _auth():
     accounts.identify()
     if request.path in OPEN_POSTS:      # these never write content
         return None
+    if request.path.startswith("/api/admin/") and not accounts.is_admin():
+        return jsonify({"error": "Only the admin can do this."}), 403 if accounts.signed_in() else 401
     if request.method in ("POST", "PUT", "DELETE") and not accounts.signed_in():
         return jsonify({"error": "Sign in to save." if accounts.CLIENT_ID else "Missing or wrong studio token."}), 401
     return None
@@ -330,15 +335,38 @@ def list_assets():
     return jsonify({**data, "assets": out})
 
 
+def stored_bytes(c, data: dict, user_id: int) -> tuple[int, int, int]:
+    """Somebody's models: how many, their bytes, and the bytes of those in the bin."""
+    rows = {r["id"]: r["entry"] for r in c.execute("SELECT id, entry FROM assets WHERE owner_id = ?", (user_id,))}
+    live = [a.get("bytes", 0) for a in data["assets"] if a["id"] in rows]
+    return len(live), sum(live), sum(json.loads(e).get("bytes", 0) for e in rows.values() if e)
+
+
+def check_room(c, data: dict, asset: dict) -> None:
+    """Refuses a model that goes over the person's limit. The bin may hold as much again, since it takes space too."""
+    limit = accounts.limits(c)
+    if not limit:
+        return
+    count, live, binned = stored_bytes(c, data, g.user["id"])
+    size, most = asset.get("bytes", 0), limit["mb"] * 1024 * 1024
+    if live + size > most:
+        raise Refused(f"Your models may take up {limit['mb']} MB in all. Delete one you don't need first.")
+    if live + binned + size > 2 * most:
+        raise Refused("Your bin is full. Models leave it 30 days after you delete them.")
+    if count >= MAX_BUILDER_ASSETS:
+        raise Refused(f"You can have up to {MAX_BUILDER_ASSETS} models and characters. Delete one you don't need first.")
+
+
 def add_asset(asset: dict, action: str) -> None:
     with _lock:
         data = load_assets()
-        data["assets"].append(asset)
-        write_json(ASSET_MANIFEST, data)
         with store.db() as c:
             who = accounts.who()
+            check_room(c, data, asset)
             c.execute("INSERT INTO assets (id, owner_id) VALUES (?, ?)", (asset["id"], who["id"]))
             store.log(c, who, action, f"asset/{asset['id']}", asset["name"])
+            data["assets"].append(asset)
+            write_json(ASSET_MANIFEST, data)
 
 
 def own_asset(c, data: dict, asset_id: str) -> dict:
@@ -387,7 +415,11 @@ def create_asset():
     asset = {"id": asset_id, "name": name, "category": category, "file": f"{asset_id}.glb",
              "bytes": (MODEL_DIR / f"{asset_id}.glb").stat().st_size, "originalBytes": original_bytes,
              "optimized": final is not raw, **stats, "createdAt": now()}
-    add_asset(asset, "asset.upload")
+    try:
+        add_asset(asset, "asset.upload")
+    except Refused:
+        (MODEL_DIR / asset["file"]).unlink(missing_ok=True)
+        raise
     return jsonify(asset), 201
 
 
@@ -472,13 +504,17 @@ def delete_asset(asset_id: str):
         if (used or others) and request.args.get("force") != "1":
             names = used + ([f"{others} by other people"] if others else [])
             return jsonify({"error": f"Asset is used in level(s): {', '.join(names)}", "usedIn": names}), 409
-        data["assets"].remove(asset)
+        bin_asset(c, data, asset)
         write_json(ASSET_MANIFEST, data)
-        c.execute("""INSERT INTO assets (id, entry, deleted_at) VALUES (?, ?, ?)
-                     ON CONFLICT (id) DO UPDATE SET entry = excluded.entry, deleted_at = excluded.deleted_at""",
-                  (asset_id, json.dumps(asset), now()))
-        store.log(c, accounts.who(), "asset.delete", f"asset/{asset_id}", asset["name"])
     return jsonify({"ok": True})
+
+
+def bin_asset(c, data: dict, asset: dict) -> None:
+    data["assets"].remove(asset)
+    c.execute("""INSERT INTO assets (id, entry, deleted_at) VALUES (?, ?, ?)
+                 ON CONFLICT (id) DO UPDATE SET entry = excluded.entry, deleted_at = excluded.deleted_at""",
+              (asset["id"], json.dumps(asset), now()))
+    store.log(c, accounts.who(), "asset.delete", f"asset/{asset['id']}", asset["name"])
 
 
 @app.post("/api/assets/<asset_id>/restore")
@@ -490,6 +526,9 @@ def restore_asset(asset_id: str):
         if not accounts.owns(row["owner_id"]):
             raise Refused("This model is not yours to change.")
         asset, data = json.loads(row["entry"]), load_assets()
+        limit = accounts.limits(c)
+        if limit and stored_bytes(c, data, g.user["id"])[1] + asset.get("bytes", 0) > limit["mb"] * 1024 * 1024:
+            raise Refused(f"Your models may take up {limit['mb']} MB in all. Delete one you don't need first.")
         data["assets"].append(asset)
         write_json(ASSET_MANIFEST, data)
         c.execute("UPDATE assets SET entry = NULL, deleted_at = NULL WHERE id = ?", (asset_id,))
@@ -997,12 +1036,20 @@ def own_level(c, world: str, level_id: str):
     return row
 
 
+def check_level_count(c) -> None:
+    """Before a level is made or comes back from the bin."""
+    limit = accounts.limits(c)
+    if limit and c.execute("SELECT count(*) FROM levels WHERE owner_id = ? AND deleted_at IS NULL",
+                           (g.user["id"],)).fetchone()[0] >= limit["levels"]:
+        raise Refused(f"You can have up to {limit['levels']} levels. Delete one you don't need first.")
+
+
 def write_level(c, level: dict, action: str, detail: str = "") -> None:
     """Every way a level changes ends here: the file, a version, and a line in the activity record."""
     who, key = accounts.who(), (level["world"], level["id"])
     n = store.add_version(c, who, "level", *key, level)
     c.execute("UPDATE levels SET deleted_at = NULL WHERE world = ? AND id = ?", key)
-    if accounts.is_admin():             # the admin needs nobody's approval; a builder's change waits for it
+    if accounts.is_admin() or not accounts.settings(c)["approval"]:     # otherwise a builder's change waits for the admin
         c.execute("UPDATE levels SET published_n = ? WHERE world = ? AND id = ? AND state = 'published'", (n, *key))
     store.log(c, who, action, "level/" + "/".join(key), level["name"], detail)
     write_json(level_path(*key), level)
@@ -1024,7 +1071,7 @@ def list_levels(world: str):
                      "updatedAt": lv.get("updatedAt"), "state": row["state"], "editable": editable}
             if editable:
                 last = store.latest(c, "level", world, row["id"])
-                entry.update(waiting=bool(row["waiting"]), mine=bool(g.user and row["owner_id"] == g.user["id"]), owner=row["owner"],
+                entry.update(waiting=bool(row["waiting"]), note=row["note"], version=last and last["n"], ownerId=row["owner_id"], mine=bool(g.user and row["owner_id"] == g.user["id"]), owner=row["owner"],
                              changed=row["state"] == "published" and bool(last) and last["n"] != row["published_n"])
             out.append(entry)
     return jsonify({"levels": out})
@@ -1050,8 +1097,12 @@ def put_level(world: str, level_id: str):
     check_id(level_id)
     body = request.get_json(silent=True)
     level = clean_level(body, level_id, world)
+    if not accounts.is_admin() and len(json.dumps(level)) > MAX_BUILDER_LEVEL:
+        raise BadRequest("This level is too large to save. Remove some objects or stories.")
     with _lock, store.db() as c:
         row = store.level_row(c, world, level_id)
+        if row is None or (row["deleted_at"] and accounts.owns(row["owner_id"])):
+            check_level_count(c)
         if row is None:
             if level_id == "main" and not accounts.is_admin():
                 raise Refused("Only the admin can save the Main level.")
@@ -1073,8 +1124,9 @@ def put_level(world: str, level_id: str):
 
 @app.put("/api/levels/<world>/<level_id>/state")
 def put_level_state(world: str, level_id: str):
-    """{"state": "private" | "link" | "published"}. From a builder, "published" asks the admin to approve it."""
-    state = body_dict().get("state")
+    """{"state": "private" | "link" | "published"}. From a builder, "published" asks the admin to approve it.
+    The admin can add "version": the one they looked at, in case the builder has saved again since."""
+    state, seen = body_dict().get("state"), body_dict().get("version")
     if state not in store.STATES:
         raise BadRequest(f"state must be one of {store.STATES}")
     with _lock, store.db() as c:
@@ -1082,15 +1134,34 @@ def put_level_state(world: str, level_id: str):
         level = current_level(row)
         if not level:
             abort(404)
-        asks = state == "published" and not accounts.is_admin()
+        asks = state == "published" and not accounts.is_admin() and accounts.settings(c)["approval"]
         if asks:
-            c.execute("UPDATE levels SET waiting = 1 WHERE world = ? AND id = ?", (world, level_id))
+            c.execute("UPDATE levels SET waiting = 1, note = NULL WHERE world = ? AND id = ?", (world, level_id))
         else:
-            n = store.latest(c, "level", world, level_id)["n"] if state == "published" else None
-            c.execute("UPDATE levels SET state = ?, published_n = ?, waiting = 0 WHERE world = ? AND id = ?", (state, n, world, level_id))
+            v = state == "published" and (store.version(c, "level", world, level_id, seen) if isinstance(seen, int)
+                                          else store.latest(c, "level", world, level_id))
+            if v is None:
+                raise Refused("That version is no longer kept. Look at the level again.", 409)
+            n = v["n"] if v else None
+            c.execute("UPDATE levels SET state = ?, published_n = ?, waiting = 0, note = NULL WHERE world = ? AND id = ?", (state, n, world, level_id))
         store.log(c, accounts.who(), "level.ask" if asks else "level.state", f"level/{world}/{level_id}", level["name"], "" if asks else state)
         row = store.level_row(c, world, level_id)
     return jsonify({"state": row["state"], "waiting": bool(row["waiting"])})
+
+
+@app.post("/api/levels/<world>/<level_id>/decline")
+def decline_level(world: str, level_id: str):
+    """The admin sends a level that waits for approval back to its owner, with a note."""
+    if not accounts.is_admin():
+        raise Refused("Only the admin can do this.")
+    note = text(body_dict().get("note"), "note", 500)
+    with _lock, store.db() as c:
+        level = current_level(own_level(c, world, level_id))
+        if not level:
+            abort(404)
+        c.execute("UPDATE levels SET waiting = 0, note = ? WHERE world = ? AND id = ?", (note or None, world, level_id))
+        store.log(c, accounts.who(), "level.decline", f"level/{world}/{level_id}", level["name"], note)
+    return jsonify({"ok": True})
 
 
 @app.get("/api/levels/<world>/<level_id>/versions")
@@ -1115,7 +1186,8 @@ def restore_level(world: str, level_id: str):
     if n is not None and (not isinstance(n, int) or isinstance(n, bool)):
         raise BadRequest("version must be a whole number")
     with _lock, store.db() as c:
-        own_level(c, world, level_id)
+        if own_level(c, world, level_id)["deleted_at"]:
+            check_level_count(c)
         v = store.version(c, "level", world, level_id, n) if n is not None else store.latest(c, "level", world, level_id)
         if not v:
             abort(404)
@@ -1124,16 +1196,21 @@ def restore_level(world: str, level_id: str):
     return jsonify(level)
 
 
+def bin_level(c, row) -> None:
+    level = current_level(row)
+    c.execute("UPDATE levels SET deleted_at = ?, waiting = 0 WHERE world = ? AND id = ?", (now(), row["world"], row["id"]))
+    store.log(c, accounts.who(), "level.delete", f"level/{row['world']}/{row['id']}", level["name"] if level else row["id"])
+    level_path(row["world"], row["id"]).unlink(missing_ok=True)
+
+
 @app.delete("/api/levels/<world>/<level_id>")
 def delete_level(world: str, level_id: str):
     """Into the bin. Its versions stay until the bin is emptied."""
     with _lock, store.db() as c:
-        level = current_level(own_level(c, world, level_id))
-        if not level:
+        row = own_level(c, world, level_id)
+        if not current_level(row):
             abort(404)
-        c.execute("UPDATE levels SET deleted_at = ?, waiting = 0 WHERE world = ? AND id = ?", (now(), world, level_id))
-        store.log(c, accounts.who(), "level.delete", f"level/{world}/{level_id}", level["name"])
-        level_path(world, level_id).unlink()
+        bin_level(c, row)
     return jsonify({"ok": True})
 
 
@@ -1169,8 +1246,6 @@ def empty_bin() -> None:
 
 @app.get("/api/admin/backup")
 def get_backup():
-    if not accounts.is_admin():
-        raise Refused("Only the admin can do this.")
     td = tempfile.TemporaryDirectory()
     out = Path(td.name) / "backup.zip"
     backup.make_zip(DATA, _lock, out)
@@ -1183,8 +1258,6 @@ def get_backup():
 
 @app.get("/api/admin/backup/status")
 def backup_status():
-    if not accounts.is_admin():
-        raise Refused("Only the admin can do this.")
     with store.db() as c:
         return jsonify({"configured": backup.CONFIGURED, "last": store.get_meta(c, "backup")})
 
@@ -1282,6 +1355,19 @@ agent.register(app, ALLOWED_ORIGINS, oauth.challenge_header)    # /api/mcp and /
 oauth.register(app)                                             # /api/oauth: signing in from the Claude apps
 
 
+# --------------------------------------------------------------------------- for the admin: people and settings
+def empty_account(c, user_id: int) -> None:
+    """Everything an account made goes to the bin."""
+    for row in c.execute("SELECT * FROM levels WHERE owner_id = ? AND deleted_at IS NULL", (user_id,)).fetchall():
+        bin_level(c, row)
+    data = load_assets()
+    theirs = {r["id"] for r in c.execute("SELECT id FROM assets WHERE owner_id = ?", (user_id,))}
+    for asset in [a for a in data["assets"] if a["id"] in theirs]:
+        bin_asset(c, data, asset)
+    write_json(ASSET_MANIFEST, data)
+
+
+admin.register(app, _lock, DATA, load_assets, stored_bytes, empty_account)
 adopt_files()
 empty_bin()
 backup.start(DATA, _lock, empty_bin)

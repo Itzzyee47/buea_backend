@@ -22,7 +22,9 @@ import store
 
 CLIENT_ID = os.environ.get("GOOGLE_CLIENT_ID", "").strip()
 ADMIN_EMAIL = os.environ.get("STUDIO_ADMIN_EMAIL", "").strip().lower()
-SIGNUP_OPEN = os.environ.get("STUDIO_SIGNUP", "").strip().lower() == "open"
+# What the admin can change on the Admin page. STUDIO_SIGNUP only says how sign-up starts out.
+DEFAULTS = {"signup": os.environ.get("STUDIO_SIGNUP", "").strip().lower() == "open", "approval": True, "levels": 10, "mb": 50}
+MOST = {"levels": 1000, "mb": 1000}
 TOKEN = os.environ.get("STUDIO_TOKEN")
 COOKIE = "buea_session"
 SESSION_DAYS = 30
@@ -67,6 +69,18 @@ def identify() -> None:
         g.password = True
 
 
+def settings(c) -> dict:
+    return {**DEFAULTS, **(store.get_meta(c, "settings") or {})}
+
+
+def limits(c) -> dict | None:
+    """How many levels and how many MB of models the person may have. None: no limit (the admin)."""
+    if is_admin() or not g.user:
+        return None
+    s = settings(c)
+    return {k: s[k] if g.user[f"max_{k}"] is None else g.user[f"max_{k}"] for k in MOST}
+
+
 def password_works() -> bool:
     if not CLIENT_ID:
         return True
@@ -99,7 +113,8 @@ def _public(u) -> dict | None:
 def register(app) -> None:
     @app.get("/api/auth/me")
     def auth_me():
-        return jsonify({"clientId": CLIENT_ID or None, "user": _public(g.user), "admin": is_admin(), "signup": SIGNUP_OPEN})
+        with store.db() as c:
+            return jsonify({"clientId": CLIENT_ID or None, "user": _public(g.user), "admin": is_admin(), "signup": settings(c)["signup"]})
 
     @app.post("/api/auth/google")
     def auth_google():
@@ -120,7 +135,7 @@ def register(app) -> None:
             first_admin = bool(ADMIN_EMAIL) and vouched and email.lower() == ADMIN_EMAIL and not has_admin(c)
             if u and u["status"] != "active":
                 return jsonify({"error": "This account is suspended."}), 403
-            if not u and not first_admin and not SIGNUP_OPEN:
+            if not u and not first_admin and not settings(c)["signup"]:
                 return jsonify({"error": "Sign-up is not open yet. You can still play every published level."}), 403
             me = {"id": u["id"] if u else None, "via": "site"}
             if u:
@@ -156,15 +171,21 @@ def register(app) -> None:
 
     @app.get("/api/activity")
     def activity():
-        """Your own actions, or everyone's for the admin. Newest first; ?before=<id> for the next page."""
+        """Your own actions, or everyone's for the admin. Newest first; ?before=<id> for the next page.
+        ?user=<id>, ?kind=level|asset|account|user|places|settings|backup and ?q=<part of a name> narrow it down."""
         if not signed_in():
             return jsonify({"error": "Sign in first."}), 401
         before = request.args.get("before", type=int) or 2 ** 62
-        mine = None if is_admin() else g.user["id"]
+        mine = request.args.get("user", type=int) if is_admin() else g.user["id"]
+        kind, q = request.args.get("kind", "")[:20], request.args.get("q", "").strip()[:60]
         with store.db() as c:
-            rows = c.execute("""SELECT activity.*, users.name AS person FROM activity LEFT JOIN users ON users.id = user_id
-                                WHERE activity.id < ? AND (? IS NULL OR user_id = ?) ORDER BY activity.id DESC LIMIT 51""",
-                             (before, mine, mine)).fetchall()
+            # a person's name is never written in the record itself, so that it is gone once their account is deleted
+            rows = c.execute("""SELECT activity.*, users.name AS person, coalesce(about.name, activity.name) AS title
+                                FROM activity LEFT JOIN users ON users.id = user_id
+                                LEFT JOIN users AS about ON activity.item = 'user/' || about.id
+                                WHERE activity.id < ? AND (? IS NULL OR user_id = ?) AND (? = '' OR action LIKE ? || '.%')
+                                AND (? = '' OR instr(lower(title), lower(?)) > 0) ORDER BY activity.id DESC LIMIT 51""",
+                             (before, mine, mine, kind, kind, q, q)).fetchall()
         return jsonify({"more": len(rows) > 50, "activity": [
             {"id": r["id"], "at": r["at"], "who": r["person"] or "Studio password", "via": r["via"], "action": r["action"],
-             "item": r["item"], "name": r["name"], "detail": r["detail"]} for r in rows[:50]]})
+             "item": r["item"], "name": r["title"], "detail": r["detail"]} for r in rows[:50]]})
