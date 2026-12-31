@@ -450,6 +450,118 @@ class Admin(Case):
         self.assertEqual({a["who"] for a in self.ann.get("/api/activity?user=1").json["activity"]}, {"ann"})
 
 
+class Invites(Case):
+    def join(self, email, invite, status):
+        body = {"sub": f"id-{email}", "email": email, "email_verified": True, "name": email.split("@")[0]}
+        r = self.visitor().post("/api/auth/google", json={"credential": base64.b64encode(json.dumps(body).encode()).decode(), "invite": invite})
+        self.assertEqual(r.status_code, status, r.text)
+
+    def test_invites(self):
+        boss, ann = self.person("boss@gmail.com"), self.person("ann@gmail.com")
+        boss.put("/api/admin/settings", json={"signup": False})
+        make = lambda **kw: boss.post("/api/admin/invites", json=kw).json
+        opened = lambda t: self.visitor().post("/api/auth/invite", json={"invite": t}).json["open"]
+        self.assertEqual(ann.post("/api/admin/invites", json={}).status_code, 403)
+        for bad in ({"days": 0}, {"days": 31}, {"days": True}, {"note": 5}, {"note": "x" * 61}):
+            self.assertEqual(boss.post("/api/admin/invites", json=bad).status_code, 400, bad)
+        one, two, three = make(note="for Zebulon"), make(), make()
+        with self.store.db() as c:
+            self.assertNotIn(one["token"], "".join(c.iterdump()))
+        self.assertTrue(opened(one["token"]))
+        self.join("ann@gmail.com", one["token"], 200)                      # she has an account: it is not used up
+        self.assertTrue(opened(one["token"]))
+        self.join("bob@gmail.com", one["token"], 200)
+        self.assertFalse(opened(one["token"]))
+        for bad in (one["token"], "x" * 32, "", None, 5):
+            self.join("eve@gmail.com", bad, 403)
+        self.join("bob@gmail.com", one["token"], 200)                      # and he can come back
+        self.assertEqual(boss.delete(f"/api/admin/invites/{one['id']}").status_code, 404)
+        self.assertEqual(boss.delete(f"/api/admin/invites/{two['id']}").status_code, 200)
+        self.join("eve@gmail.com", two["token"], 403)
+        rows = {r["id"]: r for r in boss.get("/api/admin/invites").json["invites"]}
+        self.assertEqual((rows[one["id"]]["usedBy"], rows[one["id"]]["open"], rows[three["id"]]["open"]), ("bob", False, True))
+        bob = next(u for u in boss.get("/api/admin/users").json["users"] if u["name"] == "bob")
+        boss.delete(f"/api/admin/users/{bob['id']}")
+        with self.store.db() as c:
+            self.assertNotIn("Zebulon", "".join(c.iterdump()))
+            c.execute("UPDATE invites SET expires_at = ?", (self.store.ago(days=1),))
+        self.assertFalse(opened(three["token"]))
+        self.join("eve@gmail.com", three["token"], 403)
+        with self.store.db() as c:
+            c.execute("UPDATE invites SET expires_at = ?, used_at = NULL", (self.store.ago(days=31),))
+        self.server.empty_bin()
+        self.assertEqual(boss.get("/api/admin/invites").json["invites"], [])
+
+
+class WorldBase(Case):
+    URL = "/api/levels/buea/world-base"
+
+    def setUp(self):
+        super().setUp()
+        self.boss, self.ann = self.person("boss@gmail.com"), self.person("ann@gmail.com")
+
+    def base(self, assets=None, things=(), status=200, **kw):
+        body = {**self.boss.get(self.URL).json, "entities": list(things), "overrides": {"assets": assets or {}, "buildings": []}, **kw}
+        return self.put(self.boss, "world-base", body, status)
+
+    def test_rights(self):
+        empty = self.visitor().get(self.URL)
+        self.assertEqual((empty.status_code, empty.json["entities"]), (200, []))
+        self.put(self.ann, "world-base", level(), 403)
+        saved = self.base({"okada": {"mode": "hide"}}, stories=[{"id": "s"}], traffic={"bad": 1}, name="Mine")
+        self.assertEqual((saved["name"], "stories" in saved, "traffic" in saved), ("World base", False, False))
+        self.assertEqual(self.visitor().get(self.URL).json["overrides"]["assets"], {"okada": {"mode": "hide"}})      # at once
+        self.assertNotIn("world-base", self.ids(self.visitor()) | self.ids(self.ann))
+        self.assertIn("world-base", self.ids(self.boss))
+        self.assertEqual(self.boss.delete(self.URL).status_code, 403)
+        self.assertEqual(self.boss.put(f"{self.URL}/state", json={"state": "private"}).status_code, 403)
+        self.assertEqual(self.ann.delete(self.URL).status_code, 403)
+        self.base(things=level(entities=1)["entities"], status=400)        # a spawn
+        n = self.boss.get(f"{self.URL}/versions").json["versions"][-1]["n"]
+        self.base()
+        self.boss.post(f"{self.URL}/restore", json={"version": n})
+        self.assertEqual(self.visitor().get(self.URL).json["overrides"]["assets"], {"okada": {"mode": "hide"}})
+
+    def test_original(self):
+        """A level can say "as the city came", and one plain type is not the same as that."""
+        plain = {"mode": "mix", "variants": [{"mode": "default", "weight": 100, "scale": 1}]}
+        lv = self.put(self.ann, "a", level(overrides={"assets": {"taxi": plain, "pole": {"mode": "original", "x": 1}}}))
+        self.assertEqual(lv["overrides"]["assets"], {"taxi": plain, "pole": {"mode": "original"}})
+
+    def test_models_are_adopted(self):
+        up = lambda c: c.post("/api/assets", data={"file": (io.BytesIO(glb()), "gate.glb"), "optimize": "0"}).json["id"]
+        hers, his = up(self.ann), up(self.boss)
+        gate = {"id": "g", "type": "prop", "asset": hers, "position": [0, None, 0]}
+        look = {"kiosk": {"mode": "mix", "variants": [{"mode": "asset", "asset": x} for x in (hers, his)]}}
+        saved = self.base(look, [gate])
+        copy = saved["entities"][0]["asset"]
+        self.assertNotEqual(copy, hers)
+        self.assertEqual([v["asset"] for v in saved["overrides"]["assets"]["kiosk"]["variants"]], [copy, his])
+        self.assertEqual(self.base(look, [gate])["entities"][0]["asset"], copy)                 # one copy, not one for each save
+        self.assertEqual(self.ann.put(f"/api/assets/{copy}", json={"name": "x"}).status_code, 403)
+        self.assertEqual(self.ann.delete(f"/api/assets/{hers}").status_code, 200)
+        self.assertEqual(self.visitor().get(f"/api/assets/file/{copy}.glb").status_code, 200)
+        self.assertIn(copy, {a["id"] for a in self.visitor().get("/api/assets").json["assets"]})
+        self.assertEqual(self.boss.delete(f"/api/assets/{copy}?force=1").status_code, 409)
+        self.base()
+        self.assertEqual(self.boss.delete(f"/api/assets/{copy}").status_code, 200)
+
+    def test_what_is_near(self):
+        self.put(self.ann, "a", level("Hers", entities=1))
+        self.put(self.boss, "b", level("Far", entities=0))
+        story = {"id": "s", "name": "S", "zone": {"at": {"x": 500, "z": 500}, "r": 6}, "cast": [], "scenes": []}
+        self.put(self.boss, "c", level("Story", stories=[story]))
+        for i in "abc":
+            self.boss.put(f"/api/levels/buea/{i}/state", json={"state": "published"})
+        things = [{"id": f"k{i}", "type": "builtin", "prefab": "kiosk", "position": p} for i, p in enumerate(([3, None, 3], [505, None, 500], [900, None, 0]))]
+        body = {**self.boss.get(self.URL).json, "entities": things}
+        ask = lambda c: c.post("/api/admin/base/buea/check", json=body)
+        self.assertEqual(ask(self.ann).status_code, 403)
+        self.assertEqual({n["name"] for n in ask(self.boss).json["near"]} - {"Main"}, {"Hers", "Story"})
+        self.put(self.boss, "world-base", body)
+        self.assertEqual(ask(self.boss).json["near"], [])                  # nothing new
+
+
 class Upgrade(Case):
     def test_first_database(self):
         """A database from before limits and notes gets the new columns, and keeps what it has."""

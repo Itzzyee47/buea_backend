@@ -72,6 +72,13 @@ def live_sessions(c, user_id: int) -> list:
                      (user_id, *_oldest(c))).fetchall()
 
 
+def open_invite(c, token):
+    """The invitation that belongs to a link, if it can still be used."""
+    if not isinstance(token, str) or not 20 <= len(token) <= 100:
+        return None
+    return c.execute("SELECT * FROM invites WHERE token_hash = ? AND used_at IS NULL AND expires_at > ?", (_hash(token), store.now())).fetchone()
+
+
 def has_admin(c) -> bool:
     return c.execute("SELECT 1 FROM users WHERE role = 'admin'").fetchone() is not None
 
@@ -167,7 +174,10 @@ def register(app) -> None:
             first_admin = bool(ADMIN_EMAIL) and vouched and email.lower() == ADMIN_EMAIL and not has_admin(c)
             if u and u["status"] != "active":
                 return jsonify({"error": "This account is suspended."}), 403
-            if not u and not first_admin and not settings(c)["signup"]:
+            invite = None if u else open_invite(c, body.get("invite"))
+            if not u and not first_admin and not invite and not settings(c)["signup"]:
+                if body.get("invite"):
+                    return jsonify({"error": "This invitation was already used, or it has ended. Ask for a new one."}), 403
                 return jsonify({"error": "Sign-up is not open yet. You can still play every published level."}), 403
             me = {"id": u["id"] if u else None, "via": "site"}
             if u:
@@ -175,7 +185,9 @@ def register(app) -> None:
             else:
                 me["id"] = c.execute("INSERT INTO users (google_sub, email, name, created_at) VALUES (?, ?, ?, ?)",
                                      (claims["sub"], email, name, store.now())).lastrowid
-                store.log(c, me, "account.create")
+                store.log(c, me, "account.create", detail="by invitation" if invite else "")
+                if invite:
+                    c.execute("UPDATE invites SET user_id = ?, used_at = ? WHERE id = ?", (me["id"], store.now(), invite["id"]))
             if first_admin:
                 c.execute("UPDATE users SET role = 'admin' WHERE id = ?", (me["id"],))
                 for table in ("levels", "assets"):             # what was made with the password has no known author
@@ -193,6 +205,13 @@ def register(app) -> None:
         resp.set_cookie(COOKIE, token, max_age=days * 86400, httponly=True, samesite="Lax",
                         secure=oauth.site().startswith("https://"), path="/api")
         return resp
+
+    @app.post("/api/auth/invite")
+    def auth_invite():
+        """Can this invitation still be used? Asked by the page behind the link, before anybody signs in."""
+        body = request.get_json(silent=True)
+        with store.db() as c:
+            return jsonify({"open": bool(CLIENT_ID and open_invite(c, body.get("invite") if isinstance(body, dict) else None))})
 
     @app.post("/api/auth/signout")
     def auth_signout():
