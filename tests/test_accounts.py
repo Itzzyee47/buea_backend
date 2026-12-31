@@ -161,6 +161,63 @@ class Accounts(Case):
         ann.set_cookie("buea_session", cookie.value, path="/api")
         self.put(ann, "x", level(), 401)
 
+    def age(self, column, days):
+        with self.store.db() as c:
+            c.execute(f"UPDATE sessions SET {column} = ?", (self.store.ago(days=days),))
+
+    def me(self, c):
+        return (c.get("/api/auth/me").json["user"] or {}).get("name")
+
+    def test_sessions_end(self):
+        boss, ann = self.person("boss@gmail.com"), self.person("ann@gmail.com")
+        self.age("seen_at", 13)
+        self.assertEqual(self.me(ann), "ann")                              # a visit starts the two weeks again
+        with self.store.db() as c:
+            self.assertEqual(c.execute("SELECT count(*) FROM sessions WHERE seen_at > ?", (self.store.ago(minutes=1),)).fetchone()[0], 1)
+        self.age("seen_at", 15)
+        self.assertIsNone(self.me(ann))
+        self.put(ann, "x", level(), 401)
+        boss, ann = self.person("boss@gmail.com"), self.person("ann@gmail.com")
+        self.age("created_at", 29)
+        self.assertEqual(self.me(ann), "ann")
+        self.age("created_at", 31)                                         # however often they came
+        self.assertIsNone(self.me(ann))
+        boss, ann = self.person("boss@gmail.com"), self.person("ann@gmail.com")
+        self.age("created_at", 3)
+        self.assertEqual(boss.put("/api/admin/settings", json={"days": 2}).status_code, 200)
+        self.assertIsNone(self.me(ann))                                    # a shorter limit counts at once
+        boss = self.person("boss@gmail.com")
+        for bad in ({"days": 0}, {"idle": None}, {"days": 366}, {"idle": True}, {"days": 1.5}):
+            self.assertEqual(boss.put("/api/admin/settings", json=bad).status_code, 400, bad)
+
+    def test_devices(self):
+        ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0 Safari/537.36"
+        boss, one, two, three, bob = (self.person(f"{n}@gmail.com") for n in ("boss", "ann", "ann", "ann", "bob"))
+        get = lambda c: c.get("/api/auth/sessions").json["sessions"]
+        self.assertEqual(self.visitor().get("/api/auth/sessions").status_code, 401)
+        self.assertEqual(self.visitor().delete("/api/auth/sessions").status_code, 401)
+        self.assertEqual((len(get(one)), [s["current"] for s in get(one)].count(True)), (3, True))
+        other = next(s["id"] for s in get(two) if s["current"])
+        self.assertEqual(bob.delete(f"/api/auth/sessions/{other}").status_code, 404)           # not Bob's to end
+        self.assertEqual(self.me(two), "ann")
+        self.assertEqual(one.delete(f"/api/auth/sessions/{other}").status_code, 200)
+        self.assertEqual([self.me(c) for c in (one, two, three, bob)], ["ann", None, "ann", "bob"])
+        self.assertEqual(one.delete("/api/auth/sessions").json, {"ended": 1})
+        self.assertEqual([self.me(c) for c in (one, three, bob)], ["ann", None, "bob"])
+        users = {u["name"]: u for u in boss.get("/api/admin/users").json["users"]}
+        self.assertEqual(users["ann"]["sessions"], 1)
+        self.assertEqual(bob.delete(f"/api/admin/users/{users['ann']['id']}/sessions").status_code, 403)
+        self.assertEqual(boss.delete(f"/api/admin/users/{users['ann']['id']}/sessions").json, {"ended": 1})
+        self.assertIsNone(self.me(one))
+        c = self.visitor()
+        body = {"credential": base64.b64encode(json.dumps({"sub": "id-ann@gmail.com", "email": "ann@gmail.com"}).encode()).decode()}
+        for _ in range(2):                                                 # signing in again replaces this browser's session
+            c.post("/api/auth/google", json=body, headers={"User-Agent": ua})
+        self.assertEqual([s["device"] for s in get(c)], ["Chrome on Windows"])
+        c.post("/api/auth/signout")
+        self.assertIsNone(self.me(c))
+        self.assertEqual([a["action"] for a in boss.get("/api/activity?q=ann&kind=user").json["activity"]], ["user.signout"])
+
     def test_suspended(self):
         ann = self.person("ann@gmail.com")
         with self.store.db() as c:
@@ -396,11 +453,15 @@ class Admin(Case):
 class Upgrade(Case):
     def test_first_database(self):
         """A database from before limits and notes gets the new columns, and keeps what it has."""
-        self.put(self.person("boss@gmail.com"), "b", level("Kept"))
+        before = self.person("boss@gmail.com")
+        self.put(before, "b", level("Kept"))
         with self.store.db() as c:
             for table, column, _ in self.store.ADDED:
                 c.execute(f"ALTER TABLE {table} DROP COLUMN {column}")
         self.start()
+        again = self.visitor()                                             # who was signed in stays signed in
+        again.set_cookie("buea_session", before.get_cookie("buea_session", path="/api").value, path="/api")
+        self.assertTrue(again.get("/api/auth/me").json["admin"])
         boss = self.person("boss@gmail.com")
         self.assertIn("b", self.ids(boss))
         self.assertIsNone(boss.get("/api/admin/users").json["users"][0]["maxLevels"])

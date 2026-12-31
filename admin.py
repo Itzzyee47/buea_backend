@@ -45,7 +45,8 @@ def register(app, lock, data_dir, load_assets, stored_bytes, empty_account) -> N
                 count, live, _ = stored_bytes(c, data, u["id"])
                 out.append({"id": u["id"], "name": u["name"], "email": u["email"], "role": u["role"], "status": u["status"],
                             "createdAt": u["created_at"], "seenAt": u["seen"], "levels": u["levels"], "published": u["published"],
-                            "models": count, "bytes": live, "maxLevels": u["max_levels"], "maxMb": u["max_mb"]})
+                            "models": count, "bytes": live, "maxLevels": u["max_levels"], "maxMb": u["max_mb"],
+                            "sessions": len(accounts.live_sessions(c, u["id"]))})
         return jsonify({"users": out})
 
     @app.put("/api/admin/users/<int:user_id>")
@@ -72,6 +73,17 @@ def register(app, lock, data_dir, load_assets, stored_bytes, empty_account) -> N
                 c.execute("DELETE FROM sessions WHERE user_id = ?", (user_id,))
                 store.log(c, accounts.who(), "user.suspend" if body["status"] == "suspended" else "user.allow", item)
         return jsonify({"ok": True})
+
+    @app.delete("/api/admin/users/<int:user_id>/sessions")
+    def admin_end_sessions(user_id: int):
+        """Signs the person out on every device. They can sign in again."""
+        with lock, store.db() as c:
+            u, no = builder(c, user_id)
+            if no:
+                return no
+            n = c.execute("DELETE FROM sessions WHERE user_id = ?", (user_id,)).rowcount
+            store.log(c, accounts.who(), "user.signout", f"user/{user_id}")
+        return jsonify({"ended": n})
 
     @app.delete("/api/admin/users/<int:user_id>")
     def admin_delete_user(user_id: int):
@@ -101,7 +113,7 @@ def register(app, lock, data_dir, load_assets, stored_bytes, empty_account) -> N
 
     @app.put("/api/admin/settings")
     def admin_save_settings():
-        """Any of {"signup": bool, "approval": bool, "levels": number, "mb": number}."""
+        """Any of {"signup": bool, "approval": bool, "levels": number, "mb": number, "days": number, "idle": number}."""
         body, new = sent(), {}
         for k in ("signup", "approval"):
             if k in body:
@@ -116,12 +128,19 @@ def register(app, lock, data_dir, load_assets, stored_bytes, empty_account) -> N
                     new[k] = _limit(body[k], k)
                 except ValueError as e:
                     return refuse(str(e))
+        for k in ("days", "idle"):
+            if k in body:
+                if not isinstance(body[k], int) or isinstance(body[k], bool) or not 1 <= body[k] <= accounts.MOST_DAYS:
+                    return refuse(f"The number of days must be a whole number from 1 to {accounts.MOST_DAYS}.")
+                new[k] = body[k]
         with lock, store.db() as c:
             old = accounts.settings(c)
             new = {k: v for k, v in new.items() if old[k] != v}
             if new:
                 store.set_meta(c, "settings", {**old, **new})
                 words = {"signup": ("sign-up closed", "sign-up open"), "approval": ("no approval needed", "approval needed")}
+                numbers = {"levels": "{} levels per person", "mb": "{} MB per person", "days": "sessions end after {} days",
+                           "idle": "sessions end after {} days without a visit"}
                 store.log(c, accounts.who(), "settings.save", "settings", "Settings", ", ".join(
-                    words[k][v] if k in words else f"{v} {'levels' if k == 'levels' else 'MB'} per person" for k, v in new.items()))
+                    words[k][v] if k in words else numbers[k].format(v) for k, v in new.items()))
             return jsonify(accounts.settings(c))
