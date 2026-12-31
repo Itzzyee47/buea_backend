@@ -2,6 +2,7 @@
 for every address under /api/admin/."""
 from __future__ import annotations
 
+import secrets
 import shutil
 
 from flask import g, jsonify, request
@@ -99,10 +100,49 @@ def register(app, lock, data_dir, load_assets, stored_bytes, empty_account) -> N
             for table in ("levels", "assets"):
                 c.execute(f"UPDATE {table} SET owner_id = ? WHERE owner_id = ?", (boss, user_id))
             c.execute("DELETE FROM sessions WHERE user_id = ?", (user_id,))
+            c.execute("UPDATE invites SET note = '' WHERE user_id = ?", (user_id,))        # it may say who it was for
             # the line stays, without anything that says who it was, because the activity record points to it
             c.execute("UPDATE users SET google_sub = ?, email = '', name = 'Deleted account', status = 'suspended' WHERE id = ?",
                       (f"{store.DELETED}{user_id}", user_id))
             store.log(c, accounts.who(), "user.delete", f"user/{user_id}", detail="content kept" if keep else "content deleted")
+        return jsonify({"ok": True})
+
+    @app.get("/api/admin/invites")
+    def admin_invites():
+        """Every invitation that is open, and those that were used or ran out in the last 30 days."""
+        with store.db() as c:
+            rows = c.execute("""SELECT invites.*, users.name AS person FROM invites LEFT JOIN users ON users.id = user_id
+                                ORDER BY used_at IS NOT NULL, invites.id DESC""").fetchall()
+        return jsonify({"invites": [{"id": r["id"], "note": r["note"], "createdAt": r["created_at"], "expiresAt": r["expires_at"],
+                                     "usedAt": r["used_at"], "usedBy": r["person"], "open": not r["used_at"] and r["expires_at"] > store.now()}
+                                    for r in rows]})
+
+    @app.post("/api/admin/invites")
+    def admin_invite():
+        """{"note": who it is for, "days": 1-30}. The answer holds the link's secret, which can't be read again later."""
+        body = sent()
+        note, days = body.get("note", ""), body.get("days", 7)
+        if not isinstance(note, str) or len(note) > 60:
+            return refuse("The note may have up to 60 characters.")
+        if not isinstance(days, int) or isinstance(days, bool) or not 1 <= days <= 30:
+            return refuse("An invitation can last from 1 to 30 days.")
+        if not accounts.CLIENT_ID:
+            return refuse("Accounts are not set up on this server.", 404)
+        token = secrets.token_urlsafe(24)
+        with lock, store.db() as c:
+            if c.execute("SELECT count(*) FROM invites WHERE used_at IS NULL AND expires_at > ?", (store.now(),)).fetchone()[0] >= 100:
+                return refuse("There are 100 open invitations. Cancel one first.", 403)
+            n = c.execute("INSERT INTO invites (token_hash, note, created_at, expires_at) VALUES (?, ?, ?, ?)",
+                          (accounts._hash(token), note.strip(), store.now(), store.ago(days=-days))).lastrowid
+            store.log(c, accounts.who(), "invite.create", f"invite/{n}", detail=f"for {days} day{'' if days == 1 else 's'}")
+        return jsonify({"id": n, "token": token}), 201
+
+    @app.delete("/api/admin/invites/<int:invite_id>")
+    def admin_cancel_invite(invite_id: int):
+        with lock, store.db() as c:
+            if not c.execute("DELETE FROM invites WHERE id = ? AND used_at IS NULL", (invite_id,)).rowcount:
+                return refuse("This invitation was already used or cancelled.", 404)
+            store.log(c, accounts.who(), "invite.cancel", f"invite/{invite_id}")
         return jsonify({"ok": True})
 
     @app.get("/api/admin/settings")

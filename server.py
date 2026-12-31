@@ -56,11 +56,15 @@ MAX_PLACES = 5000
 MAX_REMOVED_BUILDINGS = 5000
 ASSET_CATEGORIES = ("prop", "building", "vehicle", "vegetation", "sign", "character", "other")
 ENTITY_TYPES = ("prop", "label", "spawn", "trigger", "builtin")
+# The level whose looks, objects and building changes are in every other level too (web/src/engine/base.js). Only the admin saves it.
+BASE = "world-base"
+BASE_NAME = "World base"
+NEAR_BASE = 10                      # m between a new shared object and something a level uses, for the admin's warning
 WEATHER = ("clear", "cloudy", "mist", "rain")
 # Generated world assets a level may swap or hide (see web/src/engine/overrides.js -> DEFAULT_ASSETS).
 DEFAULT_ASSETS = ("tree_broadleaf", "tree_palm", "pole", "kiosk", "vendor_table", "market_stall", "taxi", "okada",
                   "banana", "water_tank")
-OVERRIDE_MODES = ("hide", "mix", "default", "prefab", "asset")   # default/prefab/asset: single-model (older files)
+OVERRIDE_MODES = ("hide", "mix", "original", "default", "prefab", "asset")   # default/prefab/asset: single-model (older files)
 VARIANT_MODES = ("default", "prefab", "asset")
 MAX_VARIANTS = 8
 CHUNK_RE = re.compile(r"^c_\d{2,3}_\d{2,3}$")
@@ -95,7 +99,7 @@ app.config["MAX_CONTENT_LENGTH"] = MAX_UPLOAD_MB * 1024 * 1024
 _lock = threading.Lock()
 OPEN_POSTS = ("/api/mcp", "/api/agent/next", "/api/agent/result", "/api/check/level",
               "/api/oauth/register", "/api/oauth/approve", "/api/oauth/token",
-              "/api/auth/google", "/api/auth/signout")
+              "/api/auth/google", "/api/auth/signout", "/api/auth/invite")
 ALLOWED_ORIGINS = {o for o in os.environ.get("STUDIO_ORIGINS", "").split(",") if o}
 
 
@@ -497,6 +501,8 @@ def delete_asset(asset_id: str):
         used, others = [], 0
         for row in c.execute("SELECT * FROM levels WHERE deleted_at IS NULL ORDER BY world, id").fetchall():
             if any(asset_id in level_assets(lv or {}) for lv in (current_level(row), public_level(c, row))):
+                if row["id"] == BASE:
+                    raise Refused("Every level uses this model, because it is in the World base. Take it out there first.", 409)
                 if accounts.owns(row["owner_id"]):
                     used.append(f"{row['world']}/{row['id']}")
                 else:
@@ -596,8 +602,8 @@ def clean_overrides(o) -> dict:
         if not isinstance(v, dict) or v.get("mode") not in OVERRIDE_MODES:
             raise BadRequest(f"override {k!r} needs mode in {OVERRIDE_MODES}")
         mode = v["mode"]
-        if mode == "hide":
-            assets[k] = {"mode": "hide"}
+        if mode in ("hide", "original"):                    # original: as the city came, whatever the World base says
+            assets[k] = {"mode": mode}
             continue
         # a single model is stored as a one-variant mix
         raw = v.get("variants") if mode == "mix" else [{**v, "weight": 100}]
@@ -624,8 +630,6 @@ def clean_overrides(o) -> dict:
             raise BadRequest(f"override {k!r}: at least one variant needs a weight above 0")
         # amount (street life): 0..3 x the default number (traffic counts / share of roadside spots)
         amount = num(v.get("amount", 1), "amount", 0, 3)
-        if len(variants) == 1 and variants[0]["mode"] == "default" and variants[0]["scale"] == 1 and amount == 1:
-            continue                                    # same as no override; keep files small
         assets[k] = {"mode": "mix", "variants": variants}
         if amount != 1:
             assets[k]["amount"] = amount
@@ -976,10 +980,14 @@ def clean_level(body: dict, level_id: str, world: str) -> dict:
         if not isinstance(d, int) or isinstance(d, bool) or not 0 <= d <= 6:
             raise BadRequest("environment.day must be 0 (Monday) to 6 (Sunday)")
         environment["day"] = d
+    if level_id == BASE and any(e["type"] in ("spawn", "trigger") for e in entities):
+        raise BadRequest("The World base can't have a player spawn or a trigger zone. Those belong to a level.")
     out = {"version": 1, "id": level_id, "name": text(body.get("name") or level_id, "name", 60, required=True),
            "world": world, "description": text(body.get("description"), "description", 500),
            "environment": environment, "entities": entities, "overrides": clean_overrides(body.get("overrides")),
            "updatedAt": now()}
+    if level_id == BASE:                                    # only what stands in the city; no traffic plan, no stories
+        return {**out, "name": BASE_NAME, "description": ""}
     traffic = clean_traffic(body.get("traffic"))
     if traffic is not None:
         out["traffic"] = traffic
@@ -1055,6 +1063,76 @@ def write_level(c, level: dict, action: str, detail: str = "") -> None:
     write_json(level_path(*key), level)
 
 
+def not_base(level_id: str) -> None:
+    if level_id == BASE:
+        raise Refused("The World base is always there for every level. Empty it in the level editor instead.")
+
+
+def adopt_models(c, level: dict) -> None:
+    """Models that builders made and the World base uses: the site takes a copy, so nobody else can change or delete what
+    everyone sees. The level then uses the copies."""
+    data, owners, new = load_assets(), asset_owners(c), {}
+    by_id = {a["id"]: a for a in data["assets"]}
+    for old in sorted(x for x in level_assets(level) if x in owners and x in by_id):
+        a = by_id[old]
+        have = next((x for x in data["assets"] if x.get("copyOf") == old and x["id"] not in owners and x.get("recipe") == a.get("recipe")), None)
+        if have:
+            new[old] = have["id"]
+            continue
+        new[old] = asset_id = uuid.uuid4().hex[:8]
+        copy = {**a, "id": asset_id, "copyOf": old, "createdAt": now()}
+        if "file" in a:
+            copy["file"] = f"{asset_id}.glb"
+            shutil.copy(MODEL_DIR / a["file"], MODEL_DIR / copy["file"])
+        data["assets"].append(copy)
+        c.execute("INSERT INTO assets (id, owner_id) VALUES (?, ?)", (asset_id, accounts.who()["id"]))
+        store.log(c, accounts.who(), "asset.adopt", f"asset/{asset_id}", a["name"])
+    if not new:
+        return
+    for x in [*level["entities"], *(v for o in level["overrides"]["assets"].values() for v in o.get("variants", []))]:
+        if x.get("asset") in new:
+            x["asset"] = new[x["asset"]]
+    write_json(ASSET_MANIFEST, data)
+
+
+def spots(o):
+    """Every place on the map in a level's objects and stories."""
+    if isinstance(o, list):
+        for x in o:
+            yield from spots(x)
+    elif isinstance(o, dict):
+        p = o.get("position")
+        if isinstance(p, list):
+            yield p[0], p[2]
+        elif isinstance(o.get("x"), (int, float)) and isinstance(o.get("z"), (int, float)):
+            yield o["x"], o["z"]
+        for v in o.values():
+            if isinstance(v, (dict, list)) and v is not p:
+                yield from spots(v)
+
+
+@app.post("/api/admin/base/<world>/check")
+def check_base(world: str):
+    """Before the World base is saved: which published levels use a place close to what is new in it."""
+    base = clean_level(body_dict(), BASE, check_world(world))
+    def solid(lv):
+        out = {(e.get("asset") or e.get("prefab"), e["position"][0], e["position"][2]) for e in lv["entities"] if e["type"] in ("prop", "builtin")}
+        return out | {("building", b["toX"], b["toZ"]) for b in lv["overrides"]["buildings"] if "toX" in b}
+    near = []
+    with store.db() as c:
+        row = store.level_row(c, world, BASE)
+        added = solid(base) - (solid({"entities": [], "overrides": {"buildings": []}, **(current_level(row) or {})}) if row else set())
+        rows = c.execute("""SELECT levels.*, users.name AS owner FROM levels LEFT JOIN users ON users.id = owner_id
+                            WHERE world = ? AND state = 'published' AND deleted_at IS NULL AND levels.id != ?""", (world, BASE)).fetchall()
+        for r in rows if added else ():
+            lv = public_level(c, r)
+            used = list(spots([lv.get("entities"), lv.get("stories")])) if lv else []
+            n = sum(any(math.hypot(x - a, z - b) < NEAR_BASE for a, b in used) for _, x, z in added)
+            if n:
+                near.append({"id": r["id"], "name": lv["name"], "owner": r["owner"], "objects": n})
+    return jsonify({"near": near})
+
+
 @app.get("/api/levels/<world>")
 def list_levels(world: str):
     """The published levels, and your own."""
@@ -1064,6 +1142,8 @@ def list_levels(world: str):
         for row in c.execute("""SELECT levels.*, users.name AS owner FROM levels LEFT JOIN users ON users.id = owner_id
                                 WHERE world = ? AND deleted_at IS NULL ORDER BY levels.id""", (world,)).fetchall():
             editable = accounts.owns(row["owner_id"])
+            if row["id"] == BASE and not accounts.is_admin():       # not a level to play
+                continue
             lv = readable_level(c, row) if editable or row["state"] == "published" else None
             if not lv:
                 continue
@@ -1073,6 +1153,8 @@ def list_levels(world: str):
                 last = store.latest(c, "level", world, row["id"])
                 entry.update(waiting=bool(row["waiting"]), note=row["note"], version=last and last["n"], ownerId=row["owner_id"], mine=bool(g.user and row["owner_id"] == g.user["id"]), owner=row["owner"],
                              changed=row["state"] == "published" and bool(last) and last["n"] != row["published_n"])
+            if row["id"] == BASE:
+                entry["base"] = True
             out.append(entry)
     return jsonify({"levels": out})
 
@@ -1087,6 +1169,8 @@ def get_level(world: str, level_id: str):
     if lv is None:
         if level_id == "main" and (row is None or row["deleted_at"]):   # every world has an (initially empty) main level
             return jsonify(new_level("main", "Main", world))
+        if level_id == BASE and row is None:
+            return jsonify(new_level(BASE, BASE_NAME, world))
         abort(404)
     return jsonify(lv)
 
@@ -1101,13 +1185,17 @@ def put_level(world: str, level_id: str):
         raise BadRequest("This level is too large to save. Remove some objects or stories.")
     with _lock, store.db() as c:
         row = store.level_row(c, world, level_id)
+        if level_id == BASE:
+            if not accounts.is_admin():
+                raise Refused("Only the admin can change the World base.")
+            adopt_models(c, level)
         if row is None or (row["deleted_at"] and accounts.owns(row["owner_id"])):
             check_level_count(c)
         if row is None:
             if level_id == "main" and not accounts.is_admin():
                 raise Refused("Only the admin can save the Main level.")
             # with accounts, a new level is its maker's alone until they share it
-            state = "published" if g.password else "private"
+            state = "published" if g.password or level_id == BASE else "private"
             c.execute("INSERT INTO levels (world, id, owner_id, state, created_at) VALUES (?, ?, ?, ?, ?)",
                       (world, level_id, accounts.who()["id"], state, now()))
         else:
@@ -1127,6 +1215,7 @@ def put_level_state(world: str, level_id: str):
     """{"state": "private" | "link" | "published"}. From a builder, "published" asks the admin to approve it.
     The admin can add "version": the one they looked at, in case the builder has saved again since."""
     state, seen = body_dict().get("state"), body_dict().get("version")
+    not_base(level_id)
     if state not in store.STATES:
         raise BadRequest(f"state must be one of {store.STATES}")
     with _lock, store.db() as c:
@@ -1206,6 +1295,7 @@ def bin_level(c, row) -> None:
 @app.delete("/api/levels/<world>/<level_id>")
 def delete_level(world: str, level_id: str):
     """Into the bin. Its versions stay until the bin is emptied."""
+    not_base(level_id)
     with _lock, store.db() as c:
         row = own_level(c, world, level_id)
         if not current_level(row):
@@ -1242,6 +1332,7 @@ def empty_bin() -> None:
             if file:
                 (MODEL_DIR / file).unlink(missing_ok=True)
             c.execute("DELETE FROM assets WHERE id = ?", (row["id"],))
+        c.execute("DELETE FROM invites WHERE expires_at < ? AND (used_at IS NULL OR used_at < ?)", (old, old))
 
 
 @app.get("/api/admin/backup")
