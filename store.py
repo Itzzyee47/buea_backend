@@ -47,7 +47,9 @@ CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 
 # Columns added since the first version of the database.
 # max_levels, max_mb: this person's own limits (NULL: the site's). note: why the admin sent the level back.
-ADDED = (("users", "max_levels", "INTEGER"), ("users", "max_mb", "INTEGER"), ("levels", "note", "TEXT"))
+# sessions: when it began, when it was last used, and a name for the browser, such as "Chrome on Windows".
+ADDED = (("users", "max_levels", "INTEGER"), ("users", "max_mb", "INTEGER"), ("levels", "note", "TEXT"),
+         ("sessions", "created_at", "TEXT"), ("sessions", "seen_at", "TEXT"), ("sessions", "device", "TEXT"))
 DELETED = "deleted:"            # how the google_sub of a deleted account begins
 
 _path: Path | None = None
@@ -70,6 +72,10 @@ def init(path: Path) -> None:
         for table, column, kind in ADDED:
             if column not in {r["name"] for r in c.execute(f"PRAGMA table_info({table})")}:
                 c.execute(f"ALTER TABLE {table} ADD COLUMN {column} {kind}")
+        # sessions from before those columns lasted 30 days; they count as used just now, so nobody is signed out by this
+        for r in c.execute("SELECT token_hash, expires_at FROM sessions WHERE created_at IS NULL").fetchall():
+            began = (datetime.fromisoformat(r["expires_at"]) - timedelta(days=30)).isoformat(timespec="seconds")
+            c.execute("UPDATE sessions SET created_at = ?, seen_at = ? WHERE token_hash = ?", (began, now(), r["token_hash"]))
 
 
 @contextmanager

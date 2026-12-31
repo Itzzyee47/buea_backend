@@ -13,7 +13,9 @@ from __future__ import annotations
 import hashlib
 import hmac
 import os
+import re
 import secrets
+from datetime import datetime, timedelta
 
 from flask import g, jsonify, request
 
@@ -23,11 +25,13 @@ import store
 CLIENT_ID = os.environ.get("GOOGLE_CLIENT_ID", "").strip()
 ADMIN_EMAIL = os.environ.get("STUDIO_ADMIN_EMAIL", "").strip().lower()
 # What the admin can change on the Admin page. STUDIO_SIGNUP only says how sign-up starts out.
-DEFAULTS = {"signup": os.environ.get("STUDIO_SIGNUP", "").strip().lower() == "open", "approval": True, "levels": 10, "mb": 50}
+DEFAULTS = {"signup": os.environ.get("STUDIO_SIGNUP", "").strip().lower() == "open", "approval": True, "levels": 10, "mb": 50,
+            "days": 30, "idle": 14}          # a session ends this many days after signing in, or after the last visit
 MOST = {"levels": 1000, "mb": 1000}
 TOKEN = os.environ.get("STUDIO_TOKEN")
 COOKIE = "buea_session"
-SESSION_DAYS = 30
+MOST_DAYS = 365                       # for "days" and "idle"
+SEEN_EVERY = 10                       # minutes between two notes of "last used"
 
 
 def verify_google(credential: str) -> dict | None:
@@ -45,20 +49,48 @@ def _hash(token: str) -> str:
     return hashlib.sha256(token.encode()).hexdigest()
 
 
+def _device() -> str:
+    """The browser and system in words. The full User-Agent and the network address are not kept."""
+    ua = request.headers.get("User-Agent", "")
+    find = lambda names: next((name for pattern, name in names if re.search(pattern, ua)), None)
+    browser = find((("Edg", "Edge"), ("OPR|Opera", "Opera"), ("SamsungBrowser", "Samsung Internet"), ("Firefox|FxiOS", "Firefox"),
+                    ("Chrome|CriOS", "Chrome"), ("Safari", "Safari")))
+    system = find((("iPhone", "iPhone"), ("iPad", "iPad"), ("Android", "Android"), ("Windows", "Windows"), ("CrOS", "ChromeOS"),
+                   ("Mac OS", "Mac"), ("Linux", "Linux")))
+    return f"{browser or 'A browser'} on {system}" if system else browser or "Unknown device"
+
+
+def _oldest(c) -> tuple[str, str]:
+    """A live session began after the first time and was used after the second. Read from the settings each time, so that
+    a shorter limit also ends the sessions that are open now."""
+    s = settings(c)
+    return store.ago(days=s["days"]), store.ago(days=s["idle"])
+
+
+def live_sessions(c, user_id: int) -> list:
+    return c.execute("SELECT * FROM sessions WHERE user_id = ? AND created_at > ? AND seen_at > ? ORDER BY seen_at DESC, created_at DESC",
+                     (user_id, *_oldest(c))).fetchall()
+
+
 def has_admin(c) -> bool:
     return c.execute("SELECT 1 FROM users WHERE role = 'admin'").fetchone() is not None
 
 
 def identify() -> None:
     """Sets g.user (a row, or None) and g.password (the shared password, or an open local server, gave the rights)."""
-    g.user, g.password = None, False
+    g.user, g.password, g.session = None, False, None
     cookie = request.cookies.get(COOKIE)
     # a session only counts for requests made by the site's own pages (the cookie is SameSite=Lax as well)
     if cookie and CLIENT_ID and request.headers.get("Sec-Fetch-Site") != "cross-site":
         with store.db() as c:
-            g.user = c.execute("""SELECT users.* FROM sessions JOIN users ON users.id = user_id
-                                  WHERE token_hash = ? AND expires_at > ? AND status = 'active'""",
-                               (_hash(cookie), store.now())).fetchone()
+            s = c.execute("SELECT * FROM sessions WHERE token_hash = ? AND created_at > ? AND seen_at > ?",
+                          (_hash(cookie), *_oldest(c))).fetchone()
+            if s:
+                g.user = c.execute("SELECT * FROM users WHERE id = ? AND status = 'active'", (s["user_id"],)).fetchone()
+            if g.user:
+                g.session = s["token_hash"]
+                if s["seen_at"] < store.ago(minutes=SEEN_EVERY):
+                    c.execute("UPDATE sessions SET seen_at = ? WHERE token_hash = ?", (store.now(), g.session))
     if g.user:
         return
     if TOKEN:
@@ -151,11 +183,14 @@ def register(app) -> None:
                 store.log(c, me, "account.admin")
             store.log(c, me, "account.signin")
             token = secrets.token_urlsafe(32)
-            c.execute("DELETE FROM sessions WHERE expires_at <= ?", (store.now(),))
-            c.execute("INSERT INTO sessions VALUES (?, ?, ?)", (_hash(token), me["id"], store.ago(days=-SESSION_DAYS)))
+            days = settings(c)["days"]
+            c.execute("DELETE FROM sessions WHERE created_at <= ? OR seen_at <= ? OR token_hash = ?",      # and the one this replaces
+                      (*_oldest(c), _hash(request.cookies.get(COOKIE, ""))))
+            c.execute("INSERT INTO sessions (token_hash, user_id, expires_at, created_at, seen_at, device) VALUES (?, ?, ?, ?, ?, ?)",
+                      (_hash(token), me["id"], store.ago(days=-days), store.now(), store.now(), _device()))
             u = c.execute("SELECT * FROM users WHERE id = ?", (me["id"],)).fetchone()
         resp = jsonify({"user": _public(u)})
-        resp.set_cookie(COOKIE, token, max_age=SESSION_DAYS * 86400, httponly=True, samesite="Lax",
+        resp.set_cookie(COOKIE, token, max_age=days * 86400, httponly=True, samesite="Lax",
                         secure=oauth.site().startswith("https://"), path="/api")
         return resp
 
@@ -165,9 +200,41 @@ def register(app) -> None:
         if cookie:
             with store.db() as c:
                 c.execute("DELETE FROM sessions WHERE token_hash = ?", (_hash(cookie),))
+                if g.user:
+                    store.log(c, who(), "account.signout")
         resp = jsonify({"ok": True})
         resp.delete_cookie(COOKIE, path="/api")
         return resp
+
+    @app.get("/api/auth/sessions")
+    def auth_sessions():
+        """Where the person is signed in. A session's id is the start of its hash, which says nothing about its cookie."""
+        if not g.user:
+            return jsonify({"error": "Sign in first."}), 401
+        with store.db() as c:
+            s = settings(c)
+            ends = lambda r: min(datetime.fromisoformat(r["created_at"]) + timedelta(days=s["days"]),
+                                 datetime.fromisoformat(r["seen_at"]) + timedelta(days=s["idle"])).isoformat(timespec="seconds")
+            return jsonify({"days": s["days"], "idle": s["idle"], "sessions": [
+                {"id": r["token_hash"][:16], "device": r["device"] or "Unknown device", "createdAt": r["created_at"], "seenAt": r["seen_at"],
+                 "endsAt": ends(r), "current": r["token_hash"] == g.session} for r in live_sessions(c, g.user["id"])]})
+
+    @app.delete("/api/auth/sessions")
+    @app.delete("/api/auth/sessions/<sid>")
+    def auth_end_sessions(sid: str | None = None):
+        """Ends one of the person's own sessions, or all except the one that asks."""
+        if not g.user:
+            return jsonify({"error": "Sign in first."}), 401
+        with store.db() as c:
+            if sid is None:
+                n = c.execute("DELETE FROM sessions WHERE user_id = ? AND token_hash != ?", (g.user["id"], g.session)).rowcount
+            else:
+                n = c.execute("DELETE FROM sessions WHERE user_id = ? AND substr(token_hash, 1, 16) = ?", (g.user["id"], sid)).rowcount
+                if not n:
+                    return jsonify({"error": "That device is already signed out."}), 404
+            if n:
+                store.log(c, who(), "account.signout", detail="all other devices" if sid is None else "one device")
+        return jsonify({"ended": n})
 
     @app.get("/api/activity")
     def activity():
