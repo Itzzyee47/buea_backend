@@ -422,6 +422,20 @@ class Admin(Case):
         self.assertFalse(self.visitor().get("/api/auth/me").json["signup"])
         self.person("ann@gmail.com")
 
+    def test_look(self):
+        look = {"effects": "computers", "glow": 1.5, "spread": 0.7, "edge": 2, "corners": 0.3, "exposure": 1.2, "contrast": 0.3, "colour": 1, "warmth": -0.2}
+        self.assertEqual(self.visitor().get("/api/look/buea").json, {"look": None})
+        self.assertEqual(self.ann.put("/api/admin/look/buea", json={"look": look}).status_code, 403)
+        self.assertEqual(self.visitor().put("/api/admin/look/buea", json={"look": look}).status_code, 401)
+        for bad in ({}, {"look": 1}, {"look": {**look, "glow": 9}}, {"look": {**look, "effects": "on"}}, {"look": {**look, "warmth": None}}, {"look": {**look, "edge": "NaN"}}):
+            self.assertEqual(self.boss.put("/api/admin/look/buea", json=bad).status_code, 400, bad)
+        self.assertEqual(self.boss.put("/api/admin/look/buea", json={"look": {**look, "other": 1}}).json["look"], look)
+        self.start()
+        self.assertEqual(self.visitor().get("/api/look/buea").json["look"], look)
+        boss = self.person("boss@gmail.com")
+        self.assertEqual(boss.put("/api/admin/look/buea", json={"look": None}).status_code, 200)
+        self.assertIsNone(self.visitor().get("/api/look/buea").json["look"])
+
     def test_delete_account(self):
         for keep in (False, True):
             ann = self.person("ann@gmail.com")
