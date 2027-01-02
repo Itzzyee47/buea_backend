@@ -1441,6 +1441,34 @@ def put_places(world: str):
     return jsonify(data)
 
 
+# The finish of the picture, for every player: {name: (lowest, highest)}. The defaults and the meaning are in the pages (src/engine/look.js).
+LOOK = {"glow": (0, 3), "spread": (0.2, 0.95), "edge": (0.8, 4), "corners": (0, 0.8), "exposure": (0.5, 2), "contrast": (0, 1),
+        "colour": (0, 2), "warmth": (-1, 1)}
+LOOK_EFFECTS = ("off", "computers", "everyone")
+
+
+@app.get("/api/look/<world>")
+def get_look(world: str):
+    """{"look": null} until the admin has saved one: the pages then use their own."""
+    with store.db() as c:
+        return jsonify({"look": store.get_meta(c, f"look/{check_world(world)}")})
+
+
+@app.put("/api/admin/look/<world>")
+def put_look(world: str):
+    """{"look": every value, or null for the original}."""
+    check_world(world)
+    sent, look = body_dict().get("look", 0), None
+    if sent is not None:
+        if not isinstance(sent, dict) or sent.get("effects") not in LOOK_EFFECTS:
+            raise BadRequest(f"effects must be one of {LOOK_EFFECTS}")
+        look = {"effects": sent["effects"], **{k: num(sent.get(k), k, *most) for k, most in LOOK.items()}}
+    with _lock, store.db() as c:
+        store.set_meta(c, f"look/{world}", look)
+        store.log(c, accounts.who(), "look.save", f"look/{world}", "Look of the world", "" if look else "the original look")
+    return jsonify({"look": look})
+
+
 accounts.register(app)                                          # /api/auth and /api/activity
 agent.register(app, ALLOWED_ORIGINS, oauth.challenge_header)    # /api/mcp and /api/agent: Claude and the level editor
 oauth.register(app)                                             # /api/oauth: signing in from the Claude apps
